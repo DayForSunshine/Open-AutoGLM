@@ -4,7 +4,7 @@ from enum import Enum
 from typing import Any
 
 
-class DeviceType(Enum):
+class DeviceType(Enum):  #本质上是把"合法值集合"从运行时才能验证的字符串内容，变成了编译期（严格说是静态分析期）就能验证的类型系统里的成员
     """Type of device connection tool."""
 
     ADB = "adb"

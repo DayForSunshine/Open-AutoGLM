@@ -97,7 +97,7 @@ class ModelClient:
                     time_to_first_token = time.time() - start_time
                     first_token_received = True
 
-                if in_action_phase:
+                if in_action_phase:  #
                     # Already in action phase, just accumulate content without printing
                     continue
 
@@ -106,7 +106,7 @@ class ModelClient:
                 # Check if any marker is fully present in buffer
                 marker_found = False
                 for marker in action_markers:
-                    if marker in buffer:
+                    if marker in buffer:  #如果 buffer 里已经完整出现了某个 marker（比如 do(action=），说明标记刚好凑齐了，这时才把 buffer 里 marker 之前剩下的那一小段（thinking_part）打印出来（111-113行）——但这一小段通常只是"还没来得及打印的尾巴"，不是整段思考内容
                         # Marker found, print everything before it
                         thinking_part = buffer.split(marker, 1)[0]
                         print(thinking_part, end="", flush=True)
@@ -126,7 +126,7 @@ class ModelClient:
                 # Check if buffer ends with a prefix of any marker
                 # If so, don't print yet (wait for more content)
                 is_potential_marker = False
-                for marker in action_markers:
+                for marker in action_markers:  #如果没找到完整 marker，会检查 buffer 结尾是不是某个 marker 的前缀（比如收到了 "do(" 但还不确定后面是不是 action=）。如果是潜在前缀，就先不打印，等下一个 chunk 来了再判断（126-135行）
                     for i in range(1, len(marker)):
                         if buffer.endswith(marker[:i]):
                             is_potential_marker = True
@@ -134,7 +134,7 @@ class ModelClient:
                     if is_potential_marker:
                         break
 
-                if not is_potential_marker:
+                if not is_potential_marker:  #如果既没找到 marker、结尾也不是潜在前缀，就直接把 buffer 打印出来并清空（137-140行）
                     # Safe to print the buffer
                     print(buffer, end="", flush=True)
                     buffer = ""
@@ -194,15 +194,15 @@ class ModelClient:
         # Rule 1: Check for finish(message=
         if "finish(message=" in content:
             parts = content.split("finish(message=", 1)
-            thinking = parts[0].strip()
-            action = "finish(message=" + parts[1]
+            thinking = parts[0].replace("<think>", "").replace("</think>", "").strip()
+            action = ("finish(message=" + parts[1]).replace("</answer>", "").strip()
             return thinking, action
 
         # Rule 2: Check for do(action=
         if "do(action=" in content:
             parts = content.split("do(action=", 1)
-            thinking = parts[0].strip()
-            action = "do(action=" + parts[1]
+            thinking = parts[0].replace("<think>", "").replace("</think>", "").strip()
+            action = ("do(action=" + parts[1]).replace("</answer>", "").strip()
             return thinking, action
 
         # Rule 3: Fallback to legacy XML tag parsing

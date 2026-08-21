@@ -237,13 +237,18 @@ def launch_app(
             package,
             "-c",
             "android.intent.category.LAUNCHER",
-            "1",
-        ],
+            "1",  #捕获 stdout/stderr（不打印到终端），但这里没有检查返回码或输出内容——也就是说，即使这条 ADB 命令实际执行失败（比如设备未连接、包名不存在于设备上），代码也不会感知到，仍然会继续往下走。
+        ],        #adb [-s <device_id>] shell monkey -p com.tencent.mm -c android.intent.category.LAUNCHER 1
+
         capture_output=True,
     )
     time.sleep(delay)
-    return True
-
+    return True  
+    '''
+    ADB 命令实际执行失败（设备离线、subprocess.run 返回非 0 退出码）；该包名在设备上根本没有安装；monkey 命令因权限或系统原因未能真正拉起应用。
+    这些情况下函数依然返回 True，因为代码没有检查 subprocess.run(...) 的返回结果（capture_output=True 但没有读取 .returncode 或 .stderr）。
+    所以 launch_app 返回值的准确含义是"应用名合法、命令已发出"，而不是"应用确实已经在前台运行"——上层如果要确认真实启动结果，需要依赖后续的截图/get_current_app 检测，而不能完全信任这个返回值。
+    '''
 
 def _get_adb_prefix(device_id: str | None) -> list:
     """Get ADB command prefix with optional device specifier."""

@@ -10,7 +10,9 @@ from phone_agent.actions.handler import do, finish, parse_action
 from phone_agent.config import get_messages, get_system_prompt
 from phone_agent.device_factory import get_device_factory
 from phone_agent.model import ModelClient, ModelConfig
-from phone_agent.model.client import MessageBuilder
+from phone_agent.model.client import MessageBuilder    
+#model包的 __init__.py 只显式地把 ModelClient 和 ModelConfig 从 client.py 里"提升"到了 phone_agent.model 这个包的命名空间下，并没有包含 MessageBuilder。
+#Python 的包导入机制中，子模块（client.py）里定义的名字并不会自动出现在父包（model）的命名空间里，除非父包的 __init__.py 显式 import 了它
 
 
 @dataclass
@@ -174,7 +176,7 @@ class PhoneAgent:
             print("\n" + "=" * 50)
             print(f"💭 {msgs['thinking']}:")
             print("-" * 50)
-            response = self.model_client.request(self._context)
+            response = self.model_client.request(self._context)  #
         except Exception as e:
             if self.agent_config.verbose:
                 traceback.print_exc()
@@ -188,11 +190,11 @@ class PhoneAgent:
 
         # Parse action from response
         try:
-            action = parse_action(response.action)
+            action = parse_action(response.action)  #
         except ValueError:
             if self.agent_config.verbose:
                 traceback.print_exc()
-            action = finish(message=response.action)
+            action = finish(message=response.action)  #
 
         if self.agent_config.verbose:
             # Print thinking process
@@ -207,13 +209,13 @@ class PhoneAgent:
         # Execute action
         try:
             result = self.action_handler.execute(
-                action, screenshot.width, screenshot.height
+                action, screenshot.width, screenshot.height  #action的message字段execute后会被handler.py 63行提取
             )
-        except Exception as e:
+        except Exception as e:  #由于 execute() 内部已经把 handler_method 的所有异常都吞掉了，能触发这层 except 的，只能是 execute() 内层 try 之前的代码出问题——比如第 59 行 action.get("_metadata") 如果 action 根本不是字典（理论上不应该发生，但作为防御性兜底存在）。
             if self.agent_config.verbose:
                 traceback.print_exc()
-            result = self.action_handler.execute(
-                finish(message=str(e)), screenshot.width, screenshot.height
+            result = self.action_handler.execute(  
+                finish(message=str(e)), screenshot.width, screenshot.height  #message字段execute后会被handler.py 63行提取
             )
 
         # Add assistant response to context

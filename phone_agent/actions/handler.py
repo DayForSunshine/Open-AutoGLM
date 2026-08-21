@@ -56,21 +56,21 @@ class ActionHandler:
         Returns:
             ActionResult indicating success and whether to finish.
         """
-        action_type = action.get("_metadata")
+        action_type = action.get("_metadata")  #将模型返回值比如do(action="Tap", element=[499,93])通过parse_action解析为{"_metadata": "do", "action": "Tap", "element": [499, 93]}，首先获取do/finish类型
 
         if action_type == "finish":
             return ActionResult(
                 success=True, should_finish=True, message=action.get("message")
             )
 
-        if action_type != "do":
+        if action_type != "do":  #异常分支
             return ActionResult(
                 success=False,
                 should_finish=True,
                 message=f"Unknown action type: {action_type}",
             )
 
-        action_name = action.get("action")
+        action_name = action.get("action")  #获取具体动作
         handler_method = self._get_handler(action_name)
 
         if handler_method is None:
@@ -81,7 +81,7 @@ class ActionHandler:
             )
 
         try:
-            return handler_method(action, screen_width, screen_height)
+            return handler_method(action, screen_width, screen_height)  #具体方法也返回ActionResult
         except Exception as e:
             return ActionResult(
                 success=False, should_finish=False, message=f"Action failed: {e}"
@@ -123,13 +123,13 @@ class ActionHandler:
 
         device_factory = get_device_factory()
         success = device_factory.launch_app(app_name, self.device_id)
-        if success:
+        if success:  #返回True的准确含义是"应用名合法、命令已发出"，而不是"应用确实已经在前台运行"
             return ActionResult(True, False)
         return ActionResult(False, False, f"App not found: {app_name}")
 
     def _handle_tap(self, action: dict, width: int, height: int) -> ActionResult:
         """Handle tap action."""
-        element = action.get("element")
+        element = action.get("element")  
         if not element:
             return ActionResult(False, False, "No element coordinates")
 
@@ -137,7 +137,7 @@ class ActionHandler:
 
         # Check for sensitive operation
         if "message" in action:
-            if not self.confirmation_callback(action["message"]):
+            if not self.confirmation_callback(action["message"]):  #message字段是大模型根据System prompt输出然后parse_action解析
                 return ActionResult(
                     success=False,
                     should_finish=True,
@@ -368,22 +368,22 @@ def parse_action(response: str) -> dict[str, Any]:
                 action = {"_metadata": "do"}
                 for keyword in call.keywords:
                     key = keyword.arg
-                    value = ast.literal_eval(keyword.value)
+                    value = ast.literal_eval(keyword.value) #当参数值不是合法字面量时，这个函数本身就会抛 ValueError。
                     action[key] = value
 
                 return action
             except (SyntaxError, ValueError) as e:
-                raise ValueError(f"Failed to parse do() action: {e}")
+                raise ValueError(f"Failed to parse do() action: {e}") #主动抛出一个新的异常（ValueError），把原始的 SyntaxError / ValueError 信息包装进新异常的消息文本里（f"...{e}" 会调用 SyntaxError.__str__() 把原始报错描述转成字符串拼进去）。
 
         elif response.startswith("finish"):
             action = {
                 "_metadata": "finish",
-                "message": response.replace("finish(message=", "")[1:-2],
+                "message": response.replace("finish(message=", "")[1:-2],  
             }
         else:
             raise ValueError(f"Failed to parse action: {response}")
         return action
-    except Exception as e:
+    except Exception as e:  #内层的376 / 384异常被再次捕获包装，甚至一路传到agent.py 里 agent.py:194 的 except ValueError: 才被最终处理。
         raise ValueError(f"Failed to parse action: {e}")
 
 
