@@ -203,11 +203,14 @@ python3 -m vllm.entrypoints.openai.api_server \
  --max-model-len 25480  \
  --chat-template-content-format string \
  --limit-mm-per-prompt "{\"image\":10}" \
+ --guided-decoding-backend xgrammar \
  --model zai-org/AutoGLM-Phone-9B-Multilingual \
  --port 8000
 ```
 
 - This model has the same architecture as `GLM-4.1V-9B-Thinking`. For detailed information about model deployment, you can also check [GLM-V](https://github.com/zai-org/GLM-V) for model deployment and usage guides.
+
+**Structured output (XGrammar)**: by default the client (`phone_agent/model/client.py`) sends `guided_grammar` + `guided_decoding_backend="xgrammar"` via `extra_body` (grammar defined in [phone_agent/model/grammar.py](phone_agent/model/grammar.py)) to force the model to strictly follow the `<think>{think}</think><answer>{action}</answer>` format from the system prompt, instead of relying on the model to follow it on its own. If you use SGLang or another backend that doesn't support the `guided_grammar` field, pass `--no-guided-decoding` (or set `PHONE_AGENT_NO_GUIDED_DECODING=1`) to disable it.
 
 - After successful startup, the model service will be accessible at `http://localhost:8000/v1`. If you deploy the model on a remote server, access it using that server's IP address.
 

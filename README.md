@@ -240,6 +240,7 @@ python3 -m vllm.entrypoints.openai.api_server \
  --max-model-len 25480  \
  --chat-template-content-format string \
  --limit-mm-per-prompt "{\"image\":10}" \
+ --guided-decoding-backend xgrammar \
  --model zai-org/AutoGLM-Phone-9B \
  --port 8000
 ```
@@ -256,6 +257,8 @@ python3 -m sglang.launch_server --model-path  zai-org/AutoGLM-Phone-9B \
 ```
 
 - 该模型结构与 `GLM-4.1V-9B-Thinking` 相同, 关于模型部署的详细内容，你也以查看 [GLM-V](https://github.com/zai-org/GLM-V)
+
+**关于结构化输出 (XGrammar)**: 客户端 (`phone_agent/model/client.py`) 默认会通过 `extra_body` 向 vLLM 发送 `guided_grammar` + `guided_decoding_backend="xgrammar"`（语法定义见 [phone_agent/model/grammar.py](phone_agent/model/grammar.py)），强制模型严格按照系统提示词中的 `<think>{think}</think><answer>{action}</answer>` 格式输出，不再依赖模型自觉遵循格式。若使用 SGLang 或其他不支持 `guided_grammar` 字段的后端，请加 `--no-guided-decoding` 启动参数（或设置环境变量 `PHONE_AGENT_NO_GUIDED_DECODING=1`）关闭该功能。
   获取模型部署和使用指南。
 
 - 运行成功后，将可以通过 `http://localhost:8000/v1` 访问模型服务。 如果您在远程服务器部署模型, 使用该服务器的IP访问模型.

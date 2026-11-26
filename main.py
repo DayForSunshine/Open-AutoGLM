@@ -107,7 +107,7 @@ def check_system_requirements(
                 print("❌ FAILED")
                 print(f"   Error: {tool_name} command failed to run.")
                 all_passed = False
-        except FileNotFoundError:
+        except FileNotFoundError: #专门兜住"shutil.which 认为命令可用，但真正 subprocess.run 尝试执行时系统仍报告找不到可执行文件"这种理论上矛盾、实际因符号链接/shebang/竞态而确实会发生的情况。
             print("❌ FAILED")
             print(f"   Error: {tool_name} command not found.")
             all_passed = False
@@ -168,7 +168,7 @@ def check_system_requirements(
             all_passed = False
         else:
             if device_type == DeviceType.ADB:
-                device_ids = [d.split("\t")[0] for d in devices]
+                device_ids = [d.split("\t")[0] for d in devices]  #132行信息形式
             elif device_type == DeviceType.HDC:
                 device_ids = [d.strip() for d in devices]
             else:  # IOS
@@ -405,7 +405,7 @@ Examples:
     parser.add_argument(
         "--base-url",
         type=str,
-        default=os.getenv("PHONE_AGENT_BASE_URL", "http://localhost:8000/v1"),
+        default=os.getenv("PHONE_AGENT_BASE_URL", "http://10.221.6.86:8003/v1"),  #原来http://localhost:8000/v1
         help="Model API base URL",
     )
 
@@ -428,6 +428,17 @@ Examples:
         type=int,
         default=int(os.getenv("PHONE_AGENT_MAX_STEPS", "100")),
         help="Maximum steps per task",
+    )
+
+    parser.add_argument(
+        "--no-guided-decoding",
+        action="store_true",
+        default=os.getenv("PHONE_AGENT_NO_GUIDED_DECODING", "").lower()
+        in ("1", "true", "yes"),
+        help=(
+            "Disable XGrammar-guided decoding of the <think>/<answer> format "
+            "(use if the model server does not support guided_grammar)"
+        ),
     )
 
     # Device options
@@ -750,6 +761,7 @@ def main():
         model_name=args.model,
         api_key=args.apikey,
         lang=args.lang,
+        use_guided_decoding=not args.no_guided_decoding,
     )
 
     if device_type == DeviceType.IOS:

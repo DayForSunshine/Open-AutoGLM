@@ -8,13 +8,14 @@ from typing import Any
 from openai import OpenAI
 
 from phone_agent.config.i18n import get_message
+from phone_agent.model.grammar import ACTION_GRAMMAR
 
 
 @dataclass
 class ModelConfig:
     """Configuration for the AI model."""
 
-    base_url: str = "http://localhost:8000/v1"
+    base_url: str = "http://localhost:8003/v1"      #修改初始默认8000为8003
     api_key: str = "EMPTY"
     model_name: str = "autoglm-phone-9b"
     max_tokens: int = 3000
@@ -23,6 +24,11 @@ class ModelConfig:
     frequency_penalty: float = 0.2
     extra_body: dict[str, Any] = field(default_factory=dict)
     lang: str = "cn"  # Language for UI messages: 'cn' or 'en'
+    # Force strict "<think>...</think>\n<answer>...</answer>" output via
+    # vLLM guided decoding (XGrammar backend), instead of relying on the
+    # model to follow the format in the system prompt unassisted.
+    use_guided_decoding: bool = True
+    guided_decoding_backend: str = "xgrammar"
 
 
 @dataclass
@@ -50,6 +56,25 @@ class ModelClient:
         self.config = config or ModelConfig()
         self.client = OpenAI(base_url=self.config.base_url, api_key=self.config.api_key)
 
+    def _build_extra_body(self) -> dict[str, Any]:
+        """
+        Merge guided-decoding params (XGrammar) into extra_body.
+
+        Forces the server to only emit tokens matching ACTION_GRAMMAR, i.e.
+        the "<think>...</think>\\n<answer>...</answer>" format required by
+        the system prompt. Explicit keys in config.extra_body win, so callers
+        can still opt out (e.g. use_guided_decoding=False, or pass their own
+        guided_grammar/guided_json for a different backend such as SGLang).
+        """
+        if not self.config.use_guided_decoding:
+            return self.config.extra_body
+
+        guided_params = {
+            "guided_grammar": ACTION_GRAMMAR,
+            "guided_decoding_backend": self.config.guided_decoding_backend,
+        }
+        return {**guided_params, **self.config.extra_body}
+
     def request(self, messages: list[dict[str, Any]]) -> ModelResponse:
         """
         Send a request to the model.
@@ -68,6 +93,8 @@ class ModelClient:
         time_to_first_token = None
         time_to_thinking_end = None
 
+        extra_body = self._build_extra_body()
+
         stream = self.client.chat.completions.create(
             messages=messages,
             model=self.config.model_name,
@@ -75,7 +102,7 @@ class ModelClient:
             temperature=self.config.temperature,
             top_p=self.config.top_p,
             frequency_penalty=self.config.frequency_penalty,
-            extra_body=self.config.extra_body,
+            extra_body=extra_body,
             stream=True,
         )
 
@@ -194,14 +221,26 @@ class ModelClient:
         # Rule 1: Check for finish(message=
         if "finish(message=" in content:
             parts = content.split("finish(message=", 1)
-            thinking = parts[0].replace("<think>", "").replace("</think>", "").strip()
+            thinking = (
+                parts[0]
+                .replace("<think>", "")
+                .replace("</think>", "")
+                .replace("<answer>", "")
+                .strip()
+            )
             action = ("finish(message=" + parts[1]).replace("</answer>", "").strip()
             return thinking, action
 
         # Rule 2: Check for do(action=
         if "do(action=" in content:
             parts = content.split("do(action=", 1)
-            thinking = parts[0].replace("<think>", "").replace("</think>", "").strip()
+            thinking = (
+                parts[0]
+                .replace("<think>", "")
+                .replace("</think>", "")
+                .replace("<answer>", "")
+                .strip()
+            )
             action = ("do(action=" + parts[1]).replace("</answer>", "").strip()
             return thinking, action
 
@@ -244,7 +283,7 @@ class MessageBuilder:
             content.append(
                 {
                     "type": "image_url",
-                    "image_url": {"url": f"data:image/png;base64,{image_base64}"},
+                    "image_url": {"url": f"data:image/png;base64,{image_base64}"},  #把已经是 base64 编码的图片数据拼成标准的 data URI，格式为 data:<mime类型>;base64,<base64数据>，这样模型/API 就能直接从字符串里解析出图片，而不需要额外的图片 URL 或文件上传。
                 }
             )
 
@@ -286,5 +325,5 @@ class MessageBuilder:
         Returns:
             JSON string with screen info.
         """
-        info = {"current_app": current_app, **extra_info}
-        return json.dumps(info, ensure_ascii=False)
+        info = {"current_app": current_app, **extra_info}  #将info序列化成 JSON 字符串，返回给调用方，用于拼装成模型提示词的一部分。
+        return json.dumps(info, ensure_ascii=False)  #将 Python 字典转为 JSON 格式字符串。非 ASCII 字符（例如中文应用名）会按原始 Unicode 字符输出，而不是被转义成 \uXXXX 形式，这样模型看到的文本更自然可读。

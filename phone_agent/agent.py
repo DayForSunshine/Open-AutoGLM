@@ -143,8 +143,38 @@ class PhoneAgent:
 
         # Capture current screen state
         device_factory = get_device_factory()
-        screenshot = device_factory.get_screenshot(self.agent_config.device_id)
-        current_app = device_factory.get_current_app(self.agent_config.device_id)
+        try:
+            screenshot = device_factory.get_screenshot(self.agent_config.device_id)
+            current_app = device_factory.get_current_app(self.agent_config.device_id)
+        except Exception as e:
+            # get_current_app fails fast (raises) instead of silently
+            # falling back to a guessed app name, and repeated screenshot
+            # failures raise too (see adb/screenshot.py) — surface both as a
+            # clean StepResult instead of an unhandled crash out of run()/step().
+            if self.agent_config.verbose:
+                traceback.print_exc()
+            return StepResult(
+                success=False,
+                finished=True,
+                action=None,
+                thinking="",
+                message=f"Device error: {e}",
+            )
+
+        # Screenshot capture can fail without raising (see adb/screenshot.py);
+        # when that happens, tell the model directly via text instead of
+        # silently sending a black/meaningless placeholder image.
+        extra_screen_info: dict[str, Any] = {}
+        if screenshot.is_sensitive:
+            extra_screen_info["screenshot_status"] = "blocked_sensitive_screen"
+            extra_screen_info["screenshot_note"] = (
+                "No screenshot was captured this step: the device blocked "
+                "capture, likely because the current screen is sensitive "
+                "(e.g. a payment or password page)."
+            )
+        elif screenshot.error:
+            extra_screen_info["screenshot_status"] = "capture_failed"
+            extra_screen_info["screenshot_error"] = screenshot.error
 
         # Build messages
         if is_first:
@@ -152,16 +182,20 @@ class PhoneAgent:
                 MessageBuilder.create_system_message(self.agent_config.system_prompt)
             )
 
-            screen_info = MessageBuilder.build_screen_info(current_app)
+            screen_info = MessageBuilder.build_screen_info(
+                current_app, **extra_screen_info
+            )
             text_content = f"{user_prompt}\n\n{screen_info}"
 
             self._context.append(
                 MessageBuilder.create_user_message(
-                    text=text_content, image_base64=screenshot.base64_data
+                    text=text_content, image_base64=screenshot.base64_data  #针对根据指定app_name打开操作前的图片处理，简化为只需要包含text content，但其实这里只多传一张截图，貌似没有必要去掉
                 )
             )
         else:
-            screen_info = MessageBuilder.build_screen_info(current_app)
+            screen_info = MessageBuilder.build_screen_info(
+                current_app, **extra_screen_info
+            )
             text_content = f"** Screen Info **\n\n{screen_info}"
 
             self._context.append(
@@ -176,7 +210,8 @@ class PhoneAgent:
             print("\n" + "=" * 50)
             print(f"💭 {msgs['thinking']}:")
             print("-" * 50)
-            response = self.model_client.request(self._context)  #
+            response = self.model_client.request(self._context)  #对模型原始回复进行处理再返回
+            #print("🔍 RAW RESPONSE:", response.raw_content)
         except Exception as e:
             if self.agent_config.verbose:
                 traceback.print_exc()
@@ -190,7 +225,7 @@ class PhoneAgent:
 
         # Parse action from response
         try:
-            action = parse_action(response.action)  #
+            action = parse_action(response.action)  #进一步处理response，提取出action字段，返回一个字典
         except ValueError:
             if self.agent_config.verbose:
                 traceback.print_exc()

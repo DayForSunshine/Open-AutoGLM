@@ -1,6 +1,7 @@
 """Device control utilities for Android automation."""
 
 import os
+import re
 import subprocess
 import time
 from typing import List, Optional, Tuple
@@ -17,7 +18,19 @@ def get_current_app(device_id: str | None = None) -> str:
         device_id: Optional ADB device ID for multi-device setups.
 
     Returns:
-        The app name if recognized, otherwise "System Home".
+        The app name from APP_PACKAGES if the foreground package is
+        registered, "System Home" if the launcher is focused, otherwise the
+        foreground app's raw package name (e.g. "com.xxx.yyy").
+
+    Raises:
+        ValueError: If the current foreground app cannot be determined
+            (dumpsys failed, or no package can be parsed from the focused
+            window). This return value feeds directly into the screen_info
+            shown to the model, so a wrong guess (e.g. silently reporting
+            "System Home" when that's not actually true) is worse than
+            failing loudly — the model would act on a false premise about
+            the screen state. An unregistered package name is still the
+            truth, so it is returned rather than raised.
     """
     adb_prefix = _get_adb_prefix(device_id)
 
@@ -25,17 +38,53 @@ def get_current_app(device_id: str | None = None) -> str:
         adb_prefix + ["shell", "dumpsys", "window"], capture_output=True, text=True, encoding="utf-8"
     )
     output = result.stdout
-    if not output:
-        raise ValueError("No output from dumpsys window")
+    if not output or result.returncode != 0:    #相比原来只有if not output，这里多了一个判断 result.returncode != 0，表示如果 adb shell dumpsys window 命令执行失败（返回码非 0），也会抛出 ValueError，而不是继续往下解析输出。
+        raise ValueError(
+            f"dumpsys window failed (returncode={result.returncode}, "
+            f"stdout={output.strip()!r}, stderr={result.stderr.strip()!r})"
+        )
 
     # Parse window focus info
-    for line in output.split("\n"):
-        if "mCurrentFocus" in line or "mFocusedApp" in line:
-            for app_name, package in APP_PACKAGES.items():
-                if package in line:
-                    return app_name
+    focus_lines = [     #从 adb shell dumpsys window 的输出中提取出包含 mCurrentFocus 或 mFocusedApp 的行，这些行包含了当前前台应用的包名和活动信息。后面都是基于这些行来匹配 APP_PACKAGES 中的已知包名或者launcher，判断当前前台应用。
+        line
+        for line in output.split("\n")
+        if "mCurrentFocus" in line or "mFocusedApp" in line     
+    ]
+    if not focus_lines:
+        raise ValueError(
+            "No mCurrentFocus/mFocusedApp line found in dumpsys window output; "
+            "cannot determine the current foreground app"
+        )
 
-    return "System Home"
+    for line in focus_lines:
+        for app_name, package in APP_PACKAGES.items():
+            if package in line:
+                return app_name
+
+    # No known app package matched. This is normal when the launcher is
+    # focused (device is on the home screen) - the launcher's package
+    # varies by OEM (com.android.launcher3, com.miui.home, ...) but its
+    # focused window/activity name reliably contains "launcher".
+    if any("launcher" in line.lower() for line in focus_lines):
+        return "System Home"
+
+    # Foreground app is real but not registered in APP_PACKAGES: report its
+    # actual package name (e.g. "com.xxx.yyy") and let the model decide what
+    # to do from it plus the screenshot, instead of ending the whole task.
+    for line in focus_lines:
+        match = _FOCUS_PACKAGE_RE.search(line)
+        if match:
+            return match.group(1)    #Since the regex captures the package name in group 1, this returns the raw package name of the foreground app (e.g., "com.example.app") if it is not registered in APP_PACKAGES.          
+
+    raise ValueError(
+        "Cannot parse the foreground app package from dumpsys window: "
+        f"{focus_lines[-1].strip()!r}"  #why [-1]? Because the last line is usually the most relevant one, containing the actual focused window info.
+    )
+
+
+# Package in a focus line, e.g. "mCurrentFocus=Window{1a2b u0 com.xxx.yyy/com.xxx.yyy.MainActivity}"
+# or "mFocusedApp=ActivityRecord{3c4d u0 com.xxx.yyy/.MainActivity t12}".
+_FOCUS_PACKAGE_RE = re.compile(r"\s([A-Za-z][\w]*(?:\.[\w]+)+)/")
 
 
 def tap(

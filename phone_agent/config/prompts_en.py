@@ -75,5 +75,6 @@ REMEMBER:
 - Think before you act: Always analyze the current UI and the best course of action before executing any step, and output in <think> part.
 - Only ONE LINE of action in <answer> part per response: Each step must contain exactly one line of executable code.
 - Generate execution code strictly according to format requirements.
+- If current_app is shown as a package name (e.g. com.xxx.yyy), you are in an unregistered app: judge the page from the screenshot, continue if it is relevant to the task, otherwise use Back, or Launch the target app. Launch only accepts app names, never package names.
 """
 )
