@@ -7,6 +7,92 @@ from enum import Enum
 from typing import Optional
 
 from phone_agent.config.timing import TIMING_CONFIG
+from phone_agent.errors import DeviceCommandError
+
+
+def run_adb_command(
+    cmd: list, timeout: float = 10, check: bool = True
+) -> subprocess.CompletedProcess:
+    """
+    Run an adb command and fail loudly instead of silently.
+
+    Plain subprocess.run() does not raise when the command fails (device
+    offline, "no devices/emulators found", the shell command itself returning
+    non-zero), and has no timeout, so a hung device blocks forever. Every
+    device action used to call it bare, so a tap that never reached the
+    device was still reported to the model as success.
+
+    Args:
+        cmd: Full command, including the adb prefix.
+        timeout: Seconds before giving up on a hung device/adb.
+        check: Raise DeviceCommandError on a non-zero return code. Pass False
+            when the caller needs to inspect the output of a failing command
+            first (e.g. to tell "app not installed" apart from "adb failed").
+
+    Returns:
+        The CompletedProcess (stdout/stderr as text).
+
+    Raises:
+        DeviceCommandError: On timeout, or non-zero return code if check=True.
+    """
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise DeviceCommandError(
+            f"`{' '.join(cmd)}` timed out after {timeout}s (device hung or adb unresponsive)",
+            message_key="err_cmd_timeout",
+            tool="adb",
+            timeout=f"{timeout:g}",
+        ) from e
+
+    if check and result.returncode != 0:
+        raise adb_failure(cmd, result)
+    return result
+
+
+# adb client messages meaning "the device is not reachable", as opposed to the
+# command itself failing on a reachable device.
+_ADB_OFFLINE_MARKERS = (
+    "device offline",
+    "no devices/emulators found",
+    "unauthorized",
+    "error: closed",
+    "cannot connect to daemon",
+    "daemon not running",
+)
+
+
+def adb_failure(
+    cmd: list, result: subprocess.CompletedProcess, message: str | None = None
+) -> DeviceCommandError:
+    """
+    Build the DeviceCommandError for a failed adb command.
+
+    Device-unreachable failures (offline, unauthorized, not found, ...) get an
+    i18n key so the model is told plainly that retrying the action is useless;
+    anything else keeps the raw output.
+    """
+    detail = (result.stderr or "").strip() or (result.stdout or "").strip()
+    if message is None:
+        message = (
+            f"`{' '.join(cmd)}` failed (returncode={result.returncode}): "
+            f"{detail or 'no output'}"
+        )
+    lowered = detail.lower()
+    if any(m in lowered for m in _ADB_OFFLINE_MARKERS) or (
+        "device '" in lowered and "not found" in lowered
+    ):
+        return DeviceCommandError(
+            message, message_key="err_device_offline", tool="adb", detail=detail
+        )
+    return DeviceCommandError(message)
 
 
 class ConnectionType(Enum):

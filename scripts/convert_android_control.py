@@ -26,7 +26,10 @@ Usage:
     python scripts/convert_android_control.py \\
         --input "./android_control/android_control-*" \\
         --splits ./android_control/splits.json --split train \\
-        --output-dir ./data/android_control_sft --lang en
+        --output-dir ./data/android_control_sft --lang en [--relative-paths]
+
+Image paths in the JSONL are absolute by default; with --relative-paths they are
+relative to --output-dir (LLaMA-Factory resolves them against dataset_dir).
 
 No TensorFlow required: TFRecord and tf.train.Example are decoded directly.
 """
@@ -141,7 +144,7 @@ def parse_example(buf: bytes) -> dict[str, list]:
             if entry_field != 1:
                 continue
             key, value = None, b""
-            for f, _, v in _iter_fields(entry):
+            for f, _, v in _iter_fields(entry):     
                 if f == 1:
                     key = v.decode("utf-8")
                 elif f == 2:
@@ -191,6 +194,48 @@ def package_to_app_name(pkg: str | None, app_map: dict[str, str]) -> str:
     if "launcher" in pkg.lower():
         return "System Home"  # same convention as adb/device.py get_current_app
     return app_map.get(pkg, pkg)
+
+
+def _norm_name(name: str) -> str:
+    """Case/space/punctuation-insensitive key: 'Google-Maps' == 'google maps'."""
+    return re.sub(r"[\s\-_.'’]+", "", name).lower()
+
+
+# _norm_name(key) -> APP_PACKAGES key, first key in dict order winning.
+_KEY_BY_NORM: dict[str, str] = {}
+for _k in APP_PACKAGES:
+    _KEY_BY_NORM.setdefault(_norm_name(_k), _k)
+
+
+def normalize_launch_name(
+    raw: str, next_pkg: str | None, app_map: dict[str, str]
+) -> tuple[str, str]:
+    """
+    Map an AndroidControl open_app name onto a name launch_app() accepts
+    (a key of APP_PACKAGES). Returns (name, how):
+      exact    raw is already an APP_PACKAGES key
+      name     same name up to case/spaces/punctuation ("google maps" -> "GoogleMaps")
+      package  the app that came up on the next screenshot is in APP_PACKAGES
+               ("Maps" -> "GoogleMaps" via com.google.android.apps.maps); the
+               name is the same one current_app shows for that package
+      unmapped no match: raw is kept, and launch_app will not find it
+    """
+    if raw in APP_PACKAGES:
+        return raw, "exact"
+    key = _KEY_BY_NORM.get(_norm_name(raw))
+    if key is not None:
+        return key, "name"
+    if next_pkg is not None:
+        name = app_map.get(next_pkg)
+        # The next screen is not always the requested app (e.g. "Zoom" not
+        # installed -> Chrome opens), so also require a shared word of 3+ chars:
+        # "Maps" ~ GoogleMaps, "Keep Notes" ~ GoogleKeep, but not "Zoom" ~ Chrome.
+        if name is not None and name in APP_PACKAGES:
+            target = _norm_name(name) + " " + next_pkg.lower()
+            words = [w for w in re.findall(r"[a-z0-9]+", raw.lower()) if len(w) >= 3]
+            if any(w in target for w in words):
+                return name, "package"
+    return raw, "unmapped"
 
 
 # ---------------------------------------------------------------------------
@@ -252,6 +297,21 @@ def convert_action(
 
 FINISH_MESSAGE = {"cn": "任务已完成", "en": "Task completed"}
 
+_DATE_LINE_PREFIXES = ("The current date:", "今天的日期是:")
+
+
+def system_prompt_without_date(lang: str) -> str:
+    """
+    The system prompt minus its first-line date, which prompts_*.py fill in at
+    import time: baked into training data it would be the conversion day, the
+    same for every sample and unrelated to when the screenshots were taken.
+    """
+    prompt = get_system_prompt(lang)
+    first, _, rest = prompt.partition("\n")
+    if first.startswith(_DATE_LINE_PREFIXES):
+        return rest
+    return prompt
+
 
 def _decode(v: Any) -> str:
     return v.decode("utf-8") if isinstance(v, bytes) else str(v)
@@ -265,12 +325,27 @@ def episode_to_samples(
     goal = _decode(ep["goal"][0]).strip()
     screenshots = ep["screenshots"]
     widths, heights = ep["screenshot_widths"], ep["screenshot_heights"]
-    actions = [json.loads(_decode(a)) for a in ep["actions"]]
+    actions = [json.loads(_decode(a)) for a in ep.get("actions", [])]
     instructions = [_decode(s).strip() for s in ep.get("step_instructions", [])]
     a11y_trees = ep.get("accessibility_trees", [])
 
+    if not actions:
+        # A few episodes (e.g. 13538) hold a single screenshot and no actions /
+        # step_instructions features at all. A lone finish() on the start screen
+        # would teach the model to quit immediately, so drop them.
+        stats["skipped_episodes:no_actions"] += 1
+        return [], stats
+
+    # Foreground package of each screenshot (for current_app and Launch names).
+    pkgs = [detect_package(t) for t in a11y_trees] if a11y_trees else []
+
     steps: list[tuple[int, str, str]] = []  # (screenshot index, think, action)
     for i, action in enumerate(actions):
+        if action.get("action_type") == "open_app" and args.launch_names == "normalize":
+            next_pkg = pkgs[i + 1] if i + 1 < len(pkgs) else None
+            name, how = normalize_launch_name(action["app_name"], next_pkg, app_map)
+            stats[f"launch:{how}"] += 1
+            action = {**action, "app_name": name}
         converted = convert_action(action, widths[i], heights[i], args.invert_scroll)
         if converted is None:
             stats[f"skipped_action:{action.get('action_type')}"] += 1
@@ -287,23 +362,26 @@ def episode_to_samples(
         if key in think_overrides:
             steps[k] = (idx, think_overrides[key], act)
 
-    if args.current_app == "a11y" and a11y_trees:
-        apps = [package_to_app_name(detect_package(t), app_map) for t in a11y_trees]
+    if args.current_app == "a11y" and pkgs:
+        apps = [package_to_app_name(p, app_map) for p in pkgs]
     else:
         apps = ["Unknown"] * len(screenshots)
 
     image_dir = os.path.join(args.output_dir, "images")
-    system = get_system_prompt(args.lang)
+    system = system_prompt_without_date(args.lang)
     history: list[dict] = []
     samples = []
     for k, (idx, think, act) in enumerate(steps):
         screen_info = json.dumps({"current_app": apps[idx]}, ensure_ascii=False)
         text = f"{goal}\n\n{screen_info}" if k == 0 else f"** Screen Info **\n\n{screen_info}"
 
-        image_path = os.path.abspath(os.path.join(image_dir, f"{episode_id}_{idx}.png"))
+        image_name = f"{episode_id}_{idx}.png"
+        image_path = os.path.abspath(os.path.join(image_dir, image_name))
         if not os.path.exists(image_path):
             with open(image_path, "wb") as f:
                 f.write(screenshots[idx])
+        # Relative to --output-dir (LLaMA-Factory resolves it against dataset_dir).
+        image_ref = f"images/{image_name}" if args.relative_paths else image_path
 
         answer = f"<think>{think}</think><answer>{act}</answer>"
         messages = (
@@ -317,7 +395,7 @@ def episode_to_samples(
         samples.append(
             {
                 "messages": messages,
-                "images": [image_path],
+                "images": [image_ref],
                 "episode_id": episode_id,
                 "step": k,
             }
@@ -377,9 +455,23 @@ def main() -> None:
         default="a11y",
         help="Derive current_app from the accessibility tree, or always 'Unknown'",
     )
+    parser.add_argument(
+        "--launch-names",
+        choices=["normalize", "raw"],
+        default="normalize",
+        help="Rewrite open_app names to APP_PACKAGES keys where a match is found (by name, or by "
+        "the package on the next screenshot), or keep the dataset's names as-is",
+    )
     parser.add_argument("--app-map", help="Optional JSON {package_name: app_name} added to APP_PACKAGES")
     parser.add_argument("--no-finish", dest="add_finish", action="store_false", help="Don't append a finish() step on the final screenshot")
     parser.add_argument("--invert-scroll", action="store_true", help="Flip the scroll->swipe direction mapping")
+    parser.add_argument(
+        "--relative-paths",
+        action="store_true",
+        help="Write image paths relative to --output-dir (e.g. images/123_0.png) instead of absolute "
+        "paths, so the dataset can be moved or mounted anywhere. LLaMA-Factory resolves them against "
+        "dataset_dir; for ms-swift, launch training from --output-dir",
+    )
     parser.add_argument("--max-episodes", type=int, help="Stop after N episodes (for quick tests)")
     args = parser.parse_args()
 
@@ -405,7 +497,8 @@ def main() -> None:
     out_name = f"android_control_{args.split}.jsonl"
     out_path = os.path.join(args.output_dir, out_name)
 
-    required = {"episode_id", "goal", "screenshots", "screenshot_widths", "screenshot_heights", "actions"}
+    # "actions" is not required: action-less episodes are skipped in episode_to_samples.
+    required = {"episode_id", "goal", "screenshots", "screenshot_widths", "screenshot_heights"}
     total: Counter = Counter()
     done = 0
     with open(out_path, "w", encoding="utf-8") as out:

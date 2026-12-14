@@ -8,6 +8,7 @@ from enum import Enum
 from typing import Optional
 
 from phone_agent.config.timing import TIMING_CONFIG
+from phone_agent.errors import DeviceCommandError
 
 
 # Global flag to control HDC command output
@@ -36,6 +37,72 @@ def _run_hdc_command(cmd: list, **kwargs) -> subprocess.CompletedProcess:
             print(f"[HDC] Error: {result.stderr}")
 
     return result
+
+
+def _run_hdc_action(
+    cmd: list, timeout: float = 10, fail_on_error_output: bool = False
+) -> subprocess.CompletedProcess:
+    """
+    Run an HDC device-action command and raise if it failed.
+
+    _run_hdc_command() only *prints* failures (and only in verbose mode), so a
+    tap/swipe/type that never reached the device used to be reported to the
+    model as success. Use this for every device action.
+
+    Args:
+        cmd: Full command, including the hdc prefix.
+        timeout: Seconds before giving up on a hung device/hdc.
+        fail_on_error_output: Also treat an "error:" in the output as failure,
+            for tools such as `aa start` that may report failure only in their
+            output. Off by default so normal uitest output is never misread.
+
+    Raises:
+        DeviceCommandError: On timeout, non-zero return code, or (if
+            fail_on_error_output) an "error:" in the output.
+    """
+    try:
+        result = _run_hdc_command(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise DeviceCommandError(
+            f"`{' '.join(cmd)}` timed out after {timeout}s (device hung or hdc unresponsive)",
+            message_key="err_cmd_timeout",
+            tool="hdc",
+            timeout=f"{timeout:g}",
+        ) from e
+
+    output = f"{result.stdout or ''}\n{result.stderr or ''}".strip()
+    lowered = output.lower()
+    # hdc reports an unreachable device as e.g. "[Fail]Device not founded or connected"
+    # and, unlike adb, may still exit 0, so check the output regardless of returncode.
+    if any(m in lowered for m in _HDC_OFFLINE_MARKERS):
+        raise DeviceCommandError(
+            f"`{' '.join(cmd)}` failed (returncode={result.returncode}): {output}",
+            message_key="err_device_offline",
+            tool="hdc",
+            detail=output,
+        )
+    if result.returncode != 0 or (fail_on_error_output and "error:" in lowered):
+        raise DeviceCommandError(
+            f"`{' '.join(cmd)}` failed (returncode={result.returncode}): {output or 'no output'}"
+        )
+    return result
+
+
+_HDC_OFFLINE_MARKERS = (
+    "device not founded",
+    "device not found",
+    "not connected",
+    "connect server failed",
+    "offline",
+    "unauthorized",
+)
 
 
 def set_hdc_verbose(verbose: bool):

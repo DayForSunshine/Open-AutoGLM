@@ -4,7 +4,7 @@ import base64
 import subprocess
 from typing import Optional
 
-from phone_agent.hdc.connection import _run_hdc_command
+from phone_agent.hdc.connection import _run_hdc_action, _run_hdc_command
 
 
 def type_text(text: str, device_id: str | None = None) -> None:
@@ -32,22 +32,16 @@ def type_text(text: str, device_id: str | None = None) -> None:
                 # Escape special characters for shell
                 escaped_line = line.replace('"', '\\"').replace("$", "\\$")
 
-                _run_hdc_command(
-                    hdc_prefix + ["shell", "uitest", "uiInput", "text", escaped_line],
-                    capture_output=True,
-                    text=True,
+                _run_hdc_action(
+                    hdc_prefix + ["shell", "uitest", "uiInput", "text", escaped_line]
                 )
 
             # Send ENTER key event after each line except the last one
+            # A swallowed failure here would silently drop the line break.
             if i < len(lines) - 1:
-                try:
-                    _run_hdc_command(
-                        hdc_prefix + ["shell", "uitest", "uiInput", "keyEvent", "2054"],
-                        capture_output=True,
-                        text=True,
-                    )
-                except Exception as e:
-                    print(f"[HDC] ENTER keyEvent failed: {e}")
+                _run_hdc_action(
+                    hdc_prefix + ["shell", "uitest", "uiInput", "keyEvent", "2054"]
+                )
     else:
         # Single line text - original logic
         # Escape special characters for shell (keep quotes for proper text handling)
@@ -56,10 +50,8 @@ def type_text(text: str, device_id: str | None = None) -> None:
 
         # HarmonyOS uitest uiInput text command
         # Format: hdc shell uitest uiInput text "文本内容"
-        _run_hdc_command(
-            hdc_prefix + ["shell", "uitest", "uiInput", "text", escaped_text],
-            capture_output=True,
-            text=True,
+        _run_hdc_action(
+            hdc_prefix + ["shell", "uitest", "uiInput", "text", escaped_text]
         )
 
 
@@ -77,15 +69,11 @@ def clear_text(device_id: str | None = None) -> None:
     hdc_prefix = _get_hdc_prefix(device_id)
     # Ctrl+A to select all (key code 2072 for Ctrl, 2017 for A)
     # Then delete
-    _run_hdc_command(
-        hdc_prefix + ["shell", "uitest", "uiInput", "keyEvent", "2072", "2017"],
-        capture_output=True,
-        text=True,
+    _run_hdc_action(
+        hdc_prefix + ["shell", "uitest", "uiInput", "keyEvent", "2072", "2017"]
     )
-    _run_hdc_command(
-        hdc_prefix + ["shell", "uitest", "uiInput", "keyEvent", "2055"],  # Delete key
-        capture_output=True,
-        text=True,
+    _run_hdc_action(
+        hdc_prefix + ["shell", "uitest", "uiInput", "keyEvent", "2055"]  # Delete key
     )
 
 

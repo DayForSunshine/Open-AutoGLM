@@ -2,6 +2,9 @@
 
 import time
 
+from phone_agent.errors import DeviceCommandError
+from phone_agent.xctest.device import _wda_post, check_wda_response
+
 
 def _get_wda_session_url(wda_url: str, session_id: str | None, endpoint: str) -> str:
     """
@@ -38,27 +41,15 @@ def type_text(
         session_id: Optional WDA session ID.
         frequency: Typing frequency (keys per minute). Default is 60.
 
+    Raises:
+        DeviceCommandError: If WDA is unreachable or rejects the input.
+
     Note:
         The input field must be focused before calling this function.
         Use tap() to focus on the input field first.
     """
-    try:
-        import requests
-
-        url = _get_wda_session_url(wda_url, session_id, "wda/keys")
-
-        # Send text to WDA
-        response = requests.post(
-            url, json={"value": list(text), "frequency": frequency}, timeout=30, verify=False
-        )
-
-        if response.status_code not in (200, 201):
-            print(f"Warning: Text input may have failed. Status: {response.status_code}")
-
-    except ImportError:
-        print("Error: requests library required. Install: pip install requests")
-    except Exception as e:
-        print(f"Error typing text: {e}")
+    url = _get_wda_session_url(wda_url, session_id, "wda/keys")
+    _wda_post(url, timeout=30, json={"value": list(text), "frequency": frequency})
 
 
 def clear_text(
@@ -72,35 +63,32 @@ def clear_text(
         wda_url: WebDriverAgent URL.
         session_id: Optional WDA session ID.
 
+    Raises:
+        DeviceCommandError: If neither the element clear nor the backspace
+            fallback could be sent.
+
     Note:
-        This sends a clear command to the active element.
+        This sends a clear command to the active element, falling back to
+        backspaces when there is no active element or the clear is rejected.
         The input field must be focused before calling this function.
     """
+    import requests
+
     try:
-        import requests
-
-        # First, try to get the active element
         url = _get_wda_session_url(wda_url, session_id, "element/active")
-
         response = requests.get(url, timeout=10, verify=False)
+        check_wda_response(url, response)
+        value = response.json().get("value") or {}
+        element_id = value.get("ELEMENT") or value.get("element-6066-11e4-a52e-4f735466cecf")
+        if element_id:
+            clear_url = _get_wda_session_url(wda_url, session_id, f"element/{element_id}/clear")
+            _wda_post(clear_url, timeout=10)
+            return
+    except (requests.RequestException, DeviceCommandError, ValueError, AttributeError) as e:
+        print(f"Element clear unavailable ({e}), falling back to backspaces")
 
-        if response.status_code == 200:
-            data = response.json()
-            element_id = data.get("value", {}).get("ELEMENT") or data.get("value", {}).get("element-6066-11e4-a52e-4f735466cecf")
-
-            if element_id:
-                # Clear the element
-                clear_url = _get_wda_session_url(wda_url, session_id, f"element/{element_id}/clear")
-                requests.post(clear_url, timeout=10, verify=False)
-                return
-
-        # Fallback: send backspace commands
-        _clear_with_backspace(wda_url, session_id)
-
-    except ImportError:
-        print("Error: requests library required. Install: pip install requests")
-    except Exception as e:
-        print(f"Error clearing text: {e}")
+    # Fallback: send backspace commands (raises if this fails too)
+    _clear_with_backspace(wda_url, session_id)
 
 
 def _clear_with_backspace(
@@ -115,23 +103,15 @@ def _clear_with_backspace(
         wda_url: WebDriverAgent URL.
         session_id: Optional WDA session ID.
         max_backspaces: Maximum number of backspaces to send.
+
+    Raises:
+        DeviceCommandError: If WDA is unreachable or rejects the keys.
     """
-    try:
-        import requests
+    url = _get_wda_session_url(wda_url, session_id, "wda/keys")
 
-        url = _get_wda_session_url(wda_url, session_id, "wda/keys")
-
-        # Send backspace character multiple times
-        backspace_char = "\u0008"  # Backspace Unicode character
-        requests.post(
-            url,
-            json={"value": [backspace_char] * max_backspaces},
-            timeout=10,
-            verify=False,
-        )
-
-    except Exception as e:
-        print(f"Error clearing with backspace: {e}")
+    # Send backspace character multiple times
+    backspace_char = "\u0008"  # Backspace Unicode character
+    _wda_post(url, timeout=10, json={"value": [backspace_char] * max_backspaces})
 
 
 def send_keys(
@@ -147,21 +127,15 @@ def send_keys(
         wda_url: WebDriverAgent URL.
         session_id: Optional WDA session ID.
 
+    Raises:
+        DeviceCommandError: If WDA is unreachable or rejects the keys.
+
     Example:
         >>> send_keys(["H", "e", "l", "l", "o"])
         >>> send_keys(["\n"])  # Send enter key
     """
-    try:
-        import requests
-
-        url = _get_wda_session_url(wda_url, session_id, "wda/keys")
-
-        requests.post(url, json={"value": keys}, timeout=10, verify=False)
-
-    except ImportError:
-        print("Error: requests library required. Install: pip install requests")
-    except Exception as e:
-        print(f"Error sending keys: {e}")
+    url = _get_wda_session_url(wda_url, session_id, "wda/keys")
+    _wda_post(url, timeout=10, json={"value": keys})
 
 
 def press_enter(
@@ -187,6 +161,10 @@ def hide_keyboard(
 ) -> None:
     """
     Hide the on-screen keyboard.
+
+    Deliberately best-effort (failures are only printed): WDA rejects
+    keyboard/dismiss when no keyboard is shown and on many iPhones, and the
+    text has already been typed by then, so this must not fail the action.
 
     Args:
         wda_url: WebDriverAgent URL.

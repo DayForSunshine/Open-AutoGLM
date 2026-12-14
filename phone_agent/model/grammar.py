@@ -1,13 +1,21 @@
 """XGrammar EBNF grammar enforcing the <think>/<answer> output format.
 
 Mirrors the action set defined in phone_agent/config/prompts_zh.py and
-prompts_en.py. Used with vLLM's guided decoding (guided_grammar +
-guided_decoding_backend="xgrammar") so the model cannot drift away from the
-format the system prompt asks for.
+prompts_en.py. Sent to vLLM as a grammar constraint (structured_outputs.grammar
+on newer vLLM, guided_grammar on older vLLM; see ModelClient._build_extra_body)
+so the model cannot drift away from the format the system prompt asks for.
 """
 
+# Matches what AutoGLM-Phone-9B actually generates: it starts directly with the
+# thinking text (no leading <think>) and stops with EOS right after the action
+# (no trailing </answer>), e.g. "...思考...</think>\n<answer>do(action=...)".
+# <think>/</think>/<answer>/</answer> are single special tokens; requiring the
+# leading <think> or trailing </answer> forces tokens the model never produces,
+# and vLLM 0.31 answered every such request with HTTP 500. Both are optional.
+# Strings exclude '<' so the special tokens can't leak into an argument (seen
+# as finish(message="...</think>\n<answer>finish(message=") without it).
 ACTION_GRAMMAR = r"""
-root ::= "<think>" think "</think>" "\n" "<answer>" action "</answer>"
+root ::= "<think>"? think "</think>" "\n"? "<answer>" action "</answer>"?
 
 think ::= [^<]*
 
@@ -16,7 +24,7 @@ action ::= do_launch | do_tap | do_tap_msg | do_type | do_type_name
          | do_long_press | do_double_tap | do_take_over
          | do_back | do_home | do_wait | finish
 
-string ::= "\"" [^"\\]* "\""
+string ::= "\"" [^"\\<]* "\""
 int ::= [0-9]+
 point ::= "[" int "," int "]"
 

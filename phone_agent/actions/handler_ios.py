@@ -13,6 +13,9 @@ from phone_agent.xctest import (
     swipe,
     tap,
 )
+from phone_agent.actions.handler import InvalidActionArgs, _parse_point
+from phone_agent.config.i18n import get_message
+from phone_agent.errors import DeviceCommandError
 from phone_agent.xctest.input import clear_text, hide_keyboard, type_text
 
 
@@ -36,6 +39,8 @@ class IOSActionHandler:
         confirmation_callback: Optional callback for sensitive action confirmation.
             Should return True to proceed, False to cancel.
         takeover_callback: Optional callback for takeover requests (login, captcha).
+        lang: Language of the error messages fed back to the model
+            ('cn' or 'en'), normally AgentConfig.lang.
     """
 
     def __init__(
@@ -44,8 +49,10 @@ class IOSActionHandler:
         session_id: str | None = None,
         confirmation_callback: Callable[[str], bool] | None = None,
         takeover_callback: Callable[[str], None] | None = None,
+        lang: str = "cn",
     ):
         self.wda_url = wda_url
+        self.lang = lang
         self.session_id = session_id
         self.confirmation_callback = confirmation_callback or self._default_confirmation
         self.takeover_callback = takeover_callback or self._default_takeover
@@ -75,7 +82,7 @@ class IOSActionHandler:
             return ActionResult(
                 success=False,
                 should_finish=True,
-                message=f"Unknown action type: {action_type}",
+                message=self._msg("err_unknown_action_type", action_type=action_type),
             )
 
         action_name = action.get("action")
@@ -85,19 +92,52 @@ class IOSActionHandler:
             return ActionResult(
                 success=False,
                 should_finish=False,
-                message=f"Unknown action: {action_name}",
+                message=self._msg(
+                    "err_unknown_action",
+                    action=action_name,
+                    available=", ".join(self._handlers()),
+                ),
             )
 
         try:
             return handler_method(action, screen_width, screen_height)
+        except InvalidActionArgs as e:
+            return ActionResult(
+                success=False,
+                should_finish=False,
+                message=self._msg("err_invalid_args", action=action_name, detail=e.render(self.lang)),
+            )
+        except DeviceCommandError as e:
+            return ActionResult(
+                success=False,
+                should_finish=False,
+                message=self._msg(
+                    "err_device_failed", action=action_name, detail=e.render(self.lang)
+                ),
+            )
         except Exception as e:
             return ActionResult(
-                success=False, should_finish=False, message=f"Action failed: {e}"
+                success=False,
+                should_finish=False,
+                message=self._msg(
+                    "err_action_failed",
+                    action=action_name,
+                    error_type=type(e).__name__,
+                    detail=e,
+                ),
             )
+
+    def _msg(self, key: str, **params: Any) -> str:
+        """Render an error message for the model in self.lang."""
+        return get_message(key, self.lang).format(**params)
 
     def _get_handler(self, action_name: str) -> Callable | None:
         """Get the handler method for an action."""
-        handlers = {
+        return self._handlers().get(action_name)
+
+    def _handlers(self) -> dict[str, Callable]:
+        """Map of action name -> handler method."""
+        return {
             "Launch": self._handle_launch,
             "Tap": self._handle_tap,
             "Type": self._handle_type,
@@ -113,7 +153,14 @@ class IOSActionHandler:
             "Call_API": self._handle_call_api,
             "Interact": self._handle_interact,
         }
-        return handlers.get(action_name)
+
+    def _point(
+        self, action: dict, key: str, screen_width: int, screen_height: int
+    ) -> tuple[int, int]:
+        """Validate action[key] as a 0-1000 point and convert it to absolute pixels."""
+        return self._convert_relative_to_absolute(
+            _parse_point(action, key), screen_width, screen_height
+        )
 
     def _convert_relative_to_absolute(
         self, element: list[int], screen_width: int, screen_height: int
@@ -127,22 +174,18 @@ class IOSActionHandler:
         """Handle app launch action."""
         app_name = action.get("app")
         if not app_name:
-            return ActionResult(False, False, "No app name specified")
+            raise InvalidActionArgs("arg_missing_app")
 
         success = launch_app(
             app_name, wda_url=self.wda_url, session_id=self.session_id
         )
         if success:
             return ActionResult(True, False)
-        return ActionResult(False, False, f"App not found: {app_name}")
+        return ActionResult(False, False, self._msg("err_app_not_found", app=app_name))
 
     def _handle_tap(self, action: dict, width: int, height: int) -> ActionResult:
         """Handle tap action."""
-        element = action.get("element")
-        if not element:
-            return ActionResult(False, False, "No element coordinates")
-
-        x, y = self._convert_relative_to_absolute(element, width, height)
+        x, y = self._point(action, "element", width, height)
 
         print(f"Physically tap on ({x}, {y})")
 
@@ -152,7 +195,7 @@ class IOSActionHandler:
                 return ActionResult(
                     success=False,
                     should_finish=True,
-                    message="User cancelled sensitive operation",
+                    message=self._msg("err_user_cancelled"),
                 )
 
         tap(x, y, wda_url=self.wda_url, session_id=self.session_id)
@@ -177,14 +220,8 @@ class IOSActionHandler:
 
     def _handle_swipe(self, action: dict, width: int, height: int) -> ActionResult:
         """Handle swipe action."""
-        start = action.get("start")
-        end = action.get("end")
-
-        if not start or not end:
-            return ActionResult(False, False, "Missing swipe coordinates")
-
-        start_x, start_y = self._convert_relative_to_absolute(start, width, height)
-        end_x, end_y = self._convert_relative_to_absolute(end, width, height)
+        start_x, start_y = self._point(action, "start", width, height)
+        end_x, end_y = self._point(action, "end", width, height)
 
         print(f"Physically scroll from ({start_x}, {start_y}) to ({end_x}, {end_y})")
 
@@ -210,21 +247,13 @@ class IOSActionHandler:
 
     def _handle_double_tap(self, action: dict, width: int, height: int) -> ActionResult:
         """Handle double tap action."""
-        element = action.get("element")
-        if not element:
-            return ActionResult(False, False, "No element coordinates")
-
-        x, y = self._convert_relative_to_absolute(element, width, height)
+        x, y = self._point(action, "element", width, height)
         double_tap(x, y, wda_url=self.wda_url, session_id=self.session_id)
         return ActionResult(True, False)
 
     def _handle_long_press(self, action: dict, width: int, height: int) -> ActionResult:
         """Handle long press action."""
-        element = action.get("element")
-        if not element:
-            return ActionResult(False, False, "No element coordinates")
-
-        x, y = self._convert_relative_to_absolute(element, width, height)
+        x, y = self._point(action, "element", width, height)
         long_press(
             x,
             y,

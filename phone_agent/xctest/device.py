@@ -2,9 +2,11 @@
 
 import subprocess
 import time
+from urllib.parse import urlsplit
 from typing import Optional
 
 from phone_agent.config.apps_ios import APP_PACKAGES_IOS as APP_PACKAGES
+from phone_agent.errors import DeviceCommandError
 
 SCALE_FACTOR = 3 # 3 for most modern iPhone 
 
@@ -26,6 +28,65 @@ def _get_wda_session_url(wda_url: str, session_id: str | None, endpoint: str) ->
     else:
         # Try to use WDA endpoints without session when possible
         return f"{base}/{endpoint}"
+
+
+def _wda_post(url: str, timeout: float, json: dict | None = None):
+    """
+    POST to WebDriverAgent and raise if the command did not succeed.
+
+    The action functions used to fire requests.post() without looking at the
+    response and wrapped everything in `except Exception: print(...)`, so a
+    tap on a dead/unreachable WDA was still reported to the model as success.
+
+    Raises:
+        DeviceCommandError: On connection error/timeout, a non-2xx status, or
+            a WDA error payload ({"value": {"error": ...}} or a non-zero
+            legacy "status").
+    """
+    import requests
+
+    try:
+        response = requests.post(url, json=json, timeout=timeout, verify=False)
+    except requests.Timeout as e:  # check before ConnectionError: ConnectTimeout is both
+        raise DeviceCommandError(
+            f"WDA request {url} timed out after {timeout}s: {e}",
+            message_key="err_cmd_timeout",
+            tool="WebDriverAgent",
+            timeout=f"{timeout:g}",
+        ) from e
+    except requests.ConnectionError as e:
+        raise DeviceCommandError(
+            f"WDA request {url} failed: {e}",
+            message_key="err_wda_unreachable",
+            url=f"{urlsplit(url).scheme}://{urlsplit(url).netloc}",
+            detail=e,
+        ) from e
+    except requests.RequestException as e:
+        raise DeviceCommandError(f"WDA request {url} failed: {e}") from e
+    check_wda_response(url, response)
+    return response
+
+
+def check_wda_response(url: str, response) -> None:
+    """Raise DeviceCommandError if a WDA response reports failure."""
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+
+    error = None
+    if isinstance(data, dict):
+        value = data.get("value")
+        if isinstance(value, dict) and value.get("error"):
+            error = f"{value.get('error')}: {value.get('message', '')}"
+        elif data.get("status") not in (None, 0):
+            error = f"status={data.get('status')}: {value}"
+
+    if not 200 <= response.status_code < 300 or error:
+        raise DeviceCommandError(
+            f"WDA {url} returned HTTP {response.status_code}: "
+            f"{error or response.text[:200]}"
+        )
 
 
 def get_current_app(
@@ -89,36 +150,29 @@ def tap(
         session_id: Optional WDA session ID.
         delay: Delay in seconds after tap.
     """
-    try:
-        import requests
+    url = _get_wda_session_url(wda_url, session_id, "actions")
 
-        url = _get_wda_session_url(wda_url, session_id, "actions")
+    # W3C WebDriver Actions API for tap/click
+    actions = {
+        "actions": [
+            {
+                "type": "pointer",
+                "id": "finger1",
+                "parameters": {"pointerType": "touch"},
+                "actions": [
+                    {"type": "pointerMove", "duration": 0, "x": x / SCALE_FACTOR, "y": y / SCALE_FACTOR},
+                    {"type": "pointerDown", "button": 0},
+                    {"type": "pause", "duration": 0.1},
+                    {"type": "pointerUp", "button": 0},
+                ],
+            }
+        ]
+    }
 
-        # W3C WebDriver Actions API for tap/click
-        actions = {
-            "actions": [
-                {
-                    "type": "pointer",
-                    "id": "finger1",
-                    "parameters": {"pointerType": "touch"},
-                    "actions": [
-                        {"type": "pointerMove", "duration": 0, "x": x / SCALE_FACTOR, "y": y / SCALE_FACTOR},
-                        {"type": "pointerDown", "button": 0},
-                        {"type": "pause", "duration": 0.1},
-                        {"type": "pointerUp", "button": 0},
-                    ],
-                }
-            ]
-        }
+    _wda_post(url, timeout=15, json=actions)
 
-        requests.post(url, json=actions, timeout=15, verify=False)
+    time.sleep(delay)
 
-        time.sleep(delay)
-
-    except ImportError:
-        print("Error: requests library required. Install: pip install requests")
-    except Exception as e:
-        print(f"Error tapping: {e}")
 
 
 def double_tap(
@@ -138,40 +192,33 @@ def double_tap(
         session_id: Optional WDA session ID.
         delay: Delay in seconds after double tap.
     """
-    try:
-        import requests
+    url = _get_wda_session_url(wda_url, session_id, "actions")
 
-        url = _get_wda_session_url(wda_url, session_id, "actions")
+    # W3C WebDriver Actions API for double tap
+    actions = {
+        "actions": [
+            {
+                "type": "pointer",
+                "id": "finger1",
+                "parameters": {"pointerType": "touch"},
+                "actions": [
+                    {"type": "pointerMove", "duration": 0, "x": x / SCALE_FACTOR, "y": y / SCALE_FACTOR},
+                    {"type": "pointerDown", "button": 0},
+                    {"type": "pause", "duration": 100},
+                    {"type": "pointerUp", "button": 0},
+                    {"type": "pause", "duration": 100},
+                    {"type": "pointerDown", "button": 0},
+                    {"type": "pause", "duration": 100},
+                    {"type": "pointerUp", "button": 0},
+                ],
+            }
+        ]
+    }
 
-        # W3C WebDriver Actions API for double tap
-        actions = {
-            "actions": [
-                {
-                    "type": "pointer",
-                    "id": "finger1",
-                    "parameters": {"pointerType": "touch"},
-                    "actions": [
-                        {"type": "pointerMove", "duration": 0, "x": x / SCALE_FACTOR, "y": y / SCALE_FACTOR},
-                        {"type": "pointerDown", "button": 0},
-                        {"type": "pause", "duration": 100},
-                        {"type": "pointerUp", "button": 0},
-                        {"type": "pause", "duration": 100},
-                        {"type": "pointerDown", "button": 0},
-                        {"type": "pause", "duration": 100},
-                        {"type": "pointerUp", "button": 0},
-                    ],
-                }
-            ]
-        }
+    _wda_post(url, timeout=10, json=actions)
 
-        requests.post(url, json=actions, timeout=10, verify=False)
+    time.sleep(delay)
 
-        time.sleep(delay)
-
-    except ImportError:
-        print("Error: requests library required. Install: pip install requests")
-    except Exception as e:
-        print(f"Error double tapping: {e}")
 
 
 def long_press(
@@ -193,39 +240,32 @@ def long_press(
         session_id: Optional WDA session ID.
         delay: Delay in seconds after long press.
     """
-    try:
-        import requests
+    url = _get_wda_session_url(wda_url, session_id, "actions")
 
-        url = _get_wda_session_url(wda_url, session_id, "actions")
+    # W3C WebDriver Actions API for long press
+    # Convert duration to milliseconds
+    duration_ms = int(duration * 1000)
 
-        # W3C WebDriver Actions API for long press
-        # Convert duration to milliseconds
-        duration_ms = int(duration * 1000)
+    actions = {
+        "actions": [
+            {
+                "type": "pointer",
+                "id": "finger1",
+                "parameters": {"pointerType": "touch"},
+                "actions": [
+                    {"type": "pointerMove", "duration": 0, "x": x / SCALE_FACTOR, "y": y / SCALE_FACTOR},
+                    {"type": "pointerDown", "button": 0},
+                    {"type": "pause", "duration": duration_ms},
+                    {"type": "pointerUp", "button": 0},
+                ],
+            }
+        ]
+    }
 
-        actions = {
-            "actions": [
-                {
-                    "type": "pointer",
-                    "id": "finger1",
-                    "parameters": {"pointerType": "touch"},
-                    "actions": [
-                        {"type": "pointerMove", "duration": 0, "x": x / SCALE_FACTOR, "y": y / SCALE_FACTOR},
-                        {"type": "pointerDown", "button": 0},
-                        {"type": "pause", "duration": duration_ms},
-                        {"type": "pointerUp", "button": 0},
-                    ],
-                }
-            ]
-        }
+    _wda_post(url, timeout=duration + 10, json=actions)
 
-        requests.post(url, json=actions, timeout=int(duration + 10), verify=False)
+    time.sleep(delay)
 
-        time.sleep(delay)
-
-    except ImportError:
-        print("Error: requests library required. Install: pip install requests")
-    except Exception as e:
-        print(f"Error long pressing: {e}")
 
 
 def swipe(
@@ -251,34 +291,27 @@ def swipe(
         session_id: Optional WDA session ID.
         delay: Delay in seconds after swipe.
     """
-    try:
-        import requests
+    if duration is None:
+        # Calculate duration based on distance
+        dist_sq = (start_x - end_x) ** 2 + (start_y - end_y) ** 2
+        duration = dist_sq / 1000000  # Convert to seconds
+        duration = max(0.3, min(duration, 2.0))  # Clamp between 0.3-2 seconds
 
-        if duration is None:
-            # Calculate duration based on distance
-            dist_sq = (start_x - end_x) ** 2 + (start_y - end_y) ** 2
-            duration = dist_sq / 1000000  # Convert to seconds
-            duration = max(0.3, min(duration, 2.0))  # Clamp between 0.3-2 seconds
+    url = _get_wda_session_url(wda_url, session_id, "wda/dragfromtoforduration")
 
-        url = _get_wda_session_url(wda_url, session_id, "wda/dragfromtoforduration")
+    # WDA dragfromtoforduration API payload
+    payload = {
+        "fromX": start_x / SCALE_FACTOR,
+        "fromY": start_y / SCALE_FACTOR,
+        "toX": end_x / SCALE_FACTOR,
+        "toY": end_y / SCALE_FACTOR,
+        "duration": duration,
+    }
 
-        # WDA dragfromtoforduration API payload
-        payload = {
-            "fromX": start_x / SCALE_FACTOR,
-            "fromY": start_y / SCALE_FACTOR,
-            "toX": end_x / SCALE_FACTOR,
-            "toY": end_y / SCALE_FACTOR,
-            "duration": duration,
-        }
+    _wda_post(url, timeout=duration + 10, json=payload)
 
-        requests.post(url, json=payload, timeout=int(duration + 10), verify=False)
+    time.sleep(delay)
 
-        time.sleep(delay)
-
-    except ImportError:
-        print("Error: requests library required. Install: pip install requests")
-    except Exception as e:
-        print(f"Error swiping: {e}")
 
 
 def back(
@@ -298,28 +331,21 @@ def back(
         iOS doesn't have a universal back button. This simulates a back gesture
         by swiping from the left edge of the screen.
     """
-    try:
-        import requests
+    url = _get_wda_session_url(wda_url, session_id, "wda/dragfromtoforduration")
 
-        url = _get_wda_session_url(wda_url, session_id, "wda/dragfromtoforduration")
+    # Swipe from left edge to simulate back gesture
+    payload = {
+        "fromX": 0,
+        "fromY": 640,
+        "toX": 400,
+        "toY": 640,
+        "duration": 0.3,
+    }
 
-        # Swipe from left edge to simulate back gesture
-        payload = {
-            "fromX": 0,
-            "fromY": 640,
-            "toX": 400,
-            "toY": 640,
-            "duration": 0.3,
-        }
+    _wda_post(url, timeout=10, json=payload)
 
-        requests.post(url, json=payload, timeout=10, verify=False)
+    time.sleep(delay)
 
-        time.sleep(delay)
-
-    except ImportError:
-        print("Error: requests library required. Install: pip install requests")
-    except Exception as e:
-        print(f"Error performing back gesture: {e}")
 
 
 def home(
@@ -335,19 +361,12 @@ def home(
         session_id: Optional WDA session ID.
         delay: Delay in seconds after pressing home.
     """
-    try:
-        import requests
+    url = f"{wda_url.rstrip('/')}/wda/homescreen"
 
-        url = f"{wda_url.rstrip('/')}/wda/homescreen"
+    _wda_post(url, timeout=10)
 
-        requests.post(url, timeout=10, verify=False)
+    time.sleep(delay)
 
-        time.sleep(delay)
-
-    except ImportError:
-        print("Error: requests library required. Install: pip install requests")
-    except Exception as e:
-        print(f"Error pressing home: {e}")
 
 
 def launch_app(
@@ -366,30 +385,23 @@ def launch_app(
         delay: Delay in seconds after launching.
 
     Returns:
-        True if app was launched, False if app not found.
+        True if app was launched, False if app not found (not in APP_PACKAGES).
+
+    Raises:
+        DeviceCommandError: If WDA is unreachable or rejects the launch. This
+            used to be folded into False and reported as "App not found".
     """
     if app_name not in APP_PACKAGES:
         return False
 
-    try:
-        import requests
+    bundle_id = APP_PACKAGES[app_name]
+    url = _get_wda_session_url(wda_url, session_id, "wda/apps/launch")
 
-        bundle_id = APP_PACKAGES[app_name]
-        url = _get_wda_session_url(wda_url, session_id, "wda/apps/launch")
+    _wda_post(url, timeout=10, json={"bundleId": bundle_id})
 
-        response = requests.post(
-            url, json={"bundleId": bundle_id}, timeout=10, verify=False
-        )
+    time.sleep(delay)
+    return True
 
-        time.sleep(delay)
-        return response.status_code in (200, 201)
-
-    except ImportError:
-        print("Error: requests library required. Install: pip install requests")
-        return False
-    except Exception as e:
-        print(f"Error launching app: {e}")
-        return False
 
 
 def get_screen_size(
@@ -443,16 +455,9 @@ def press_button(
         session_id: Optional WDA session ID.
         delay: Delay in seconds after pressing.
     """
-    try:
-        import requests
+    url = f"{wda_url.rstrip('/')}/wda/pressButton"
 
-        url = f"{wda_url.rstrip('/')}/wda/pressButton"
+    _wda_post(url, timeout=10, json={"name": button_name})
 
-        requests.post(url, json={"name": button_name}, timeout=10, verify=False)
+    time.sleep(delay)
 
-        time.sleep(delay)
-
-    except ImportError:
-        print("Error: requests library required. Install: pip install requests")
-    except Exception as e:
-        print(f"Error pressing button: {e}")

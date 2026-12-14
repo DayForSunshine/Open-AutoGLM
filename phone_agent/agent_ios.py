@@ -94,10 +94,12 @@ class IOSPhoneAgent:
             session_id=self.agent_config.session_id,
             confirmation_callback=confirmation_callback,
             takeover_callback=takeover_callback,
+            lang=self.agent_config.lang,
         )
 
         self._context: list[dict[str, Any]] = []
         self._step_count = 0
+        self._last_action_error: str | None = None
 
     def run(self, task: str) -> str:
         """
@@ -111,6 +113,7 @@ class IOSPhoneAgent:
         """
         self._context = []
         self._step_count = 0
+        self._last_action_error = None
 
         # First step with user prompt
         result = self._execute_step(task, is_first=True)
@@ -150,6 +153,7 @@ class IOSPhoneAgent:
         """Reset the agent state for a new task."""
         self._context = []
         self._step_count = 0
+        self._last_action_error = None
 
     def _execute_step(
         self, user_prompt: str | None = None, is_first: bool = False
@@ -167,13 +171,21 @@ class IOSPhoneAgent:
             wda_url=self.agent_config.wda_url, session_id=self.agent_config.session_id
         )
 
+        extra_screen_info: dict[str, Any] = {}
+        # Tell the model if its previous action failed. Without this it only
+        # sees the new screenshot and tends to repeat the same failing action.
+        if self._last_action_error:
+            extra_screen_info["last_action_status"] = "failed"
+            extra_screen_info["last_action_error"] = self._last_action_error
+            self._last_action_error = None  # report each failure only once
+
         # Build messages
         if is_first:
             self._context.append(
                 MessageBuilder.create_system_message(self.agent_config.system_prompt)
             )
 
-            screen_info = MessageBuilder.build_screen_info(current_app)
+            screen_info = MessageBuilder.build_screen_info(current_app, **extra_screen_info)
             text_content = f"{user_prompt}\n\n{screen_info}"
 
             self._context.append(
@@ -182,7 +194,7 @@ class IOSPhoneAgent:
                 )
             )
         else:
-            screen_info = MessageBuilder.build_screen_info(current_app)
+            screen_info = MessageBuilder.build_screen_info(current_app, **extra_screen_info)
             text_content = f"** Screen Info **\n\n{screen_info}"
 
             self._context.append(
@@ -249,6 +261,10 @@ class IOSPhoneAgent:
 
         # Check if finished
         finished = action.get("_metadata") == "finish" or result.should_finish
+
+        # Remember a failed (but not task-ending) action for the next step's screen_info
+        if not result.success and not finished:
+            self._last_action_error = result.message or "Action failed"
 
         if finished and self.agent_config.verbose:
             msgs = get_messages(self.agent_config.lang)

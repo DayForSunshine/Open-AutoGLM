@@ -30,6 +30,7 @@ from phone_agent.config.apps_harmonyos import list_supported_apps as list_harmon
 from phone_agent.config.apps_ios import list_supported_apps as list_ios_apps
 from phone_agent.device_factory import DeviceType, get_device_factory, set_device_type
 from phone_agent.model import ModelConfig
+from phone_agent.recorder import TrajectoryRecorder
 from phone_agent.xctest import XCTestConnection
 from phone_agent.xctest import list_devices as list_ios_devices
 
@@ -437,7 +438,17 @@ Examples:
         in ("1", "true", "yes"),
         help=(
             "Disable XGrammar-guided decoding of the <think>/<answer> format "
-            "(use if the model server does not support guided_grammar)"
+            "(use if the model server does not support grammar-constrained decoding)"
+        ),
+    )
+
+    parser.add_argument(
+        "--guided-decoding-api",
+        choices=["structured_outputs", "legacy"],
+        default=os.getenv("PHONE_AGENT_GUIDED_DECODING_API", "structured_outputs"),
+        help=(
+            "Request field for the grammar: 'structured_outputs' for newer vLLM "
+            "(default), 'legacy' (guided_grammar) for older vLLM such as NGC vllm:25.09"
         ),
     )
 
@@ -523,6 +534,15 @@ Examples:
         choices=["adb", "hdc", "ios"],
         default=os.getenv("PHONE_AGENT_DEVICE_TYPE", "adb"),
         help="Device type: adb for Android, hdc for HarmonyOS, ios for iPhone (default: adb)",
+    )
+
+    parser.add_argument(
+        "--record-dir",
+        type=str,
+        default=os.getenv("PHONE_AGENT_RECORD_DIR"),
+        help="Save every step (screenshot, prompt, model output, result) under this "
+        "directory for building fine-tuning data; asks after each task whether it "
+        "succeeded (Android/HarmonyOS only)",
     )
 
     parser.add_argument(
@@ -692,6 +712,27 @@ def handle_device_commands(args) -> bool:
     return False
 
 
+def ask_episode_label(recorder: TrajectoryRecorder | None, lang: str) -> None:
+    """After a recorded task, ask whether it succeeded and store the label."""
+    if recorder is None or recorder.episode is None or not sys.stdin.isatty():
+        return
+    if lang == "cn":
+        prompt = "📝 任务是否成功完成？[y] 成功 / [n] 失败 / 回车跳过: "
+        note_prompt = "   备注（可选，回车跳过）: "
+    else:
+        prompt = "📝 Did the task succeed? [y] yes / [n] no / Enter to skip: "
+        note_prompt = "   Note (optional, Enter to skip): "
+    try:
+        answer = input(prompt).strip().lower()
+        label = {"y": "success", "n": "fail"}.get(answer)
+        note = input(note_prompt).strip() if label else ""
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return
+    recorder.set_label(label, note)
+    print(f"   → {recorder.episode_dir}\n")
+
+
 def main():
     """Main entry point."""
     args = parse_args()
@@ -762,7 +803,24 @@ def main():
         api_key=args.apikey,
         lang=args.lang,
         use_guided_decoding=not args.no_guided_decoding,
+        guided_decoding_api=args.guided_decoding_api,
     )
+
+    recorder = None
+    if args.record_dir:
+        if device_type == DeviceType.IOS:
+            print("⚠️  --record-dir is not supported for iOS yet; recording disabled.")
+        else:
+            recorder = TrajectoryRecorder(
+                args.record_dir,
+                meta={
+                    "model": args.model,
+                    "base_url": args.base_url,
+                    "lang": args.lang,
+                    "device_type": args.device_type,
+                    "device_id": args.device_id,
+                },
+            )
 
     if device_type == DeviceType.IOS:
         # Create iOS agent
@@ -790,6 +848,7 @@ def main():
         agent = PhoneAgent(
             model_config=model_config,
             agent_config=agent_config,
+            recorder=recorder,
         )
 
     # Print header
@@ -804,6 +863,8 @@ def main():
     print(f"Max Steps: {agent_config.max_steps}")
     print(f"Language: {agent_config.lang}")
     print(f"Device Type: {args.device_type.upper()}")
+    if recorder:
+        print(f"Recording to: {recorder.root_dir}")
 
     # Show iOS-specific config
     if device_type == DeviceType.IOS:
@@ -832,8 +893,14 @@ def main():
     # Run with provided task or enter interactive mode
     if args.task:
         print(f"\nTask: {args.task}\n")
-        result = agent.run(args.task)
+        try:
+            result = agent.run(args.task)
+        except KeyboardInterrupt:
+            if recorder:
+                recorder.end_episode("interrupted")
+            raise
         print(f"\nResult: {result}")
+        ask_episode_label(recorder, args.lang)
     else:
         # Interactive mode
         print("\nEntering interactive mode. Type 'quit' to exit.\n")
@@ -852,9 +919,12 @@ def main():
                 print()
                 result = agent.run(task)
                 print(f"\nResult: {result}\n")
+                ask_episode_label(recorder, args.lang)
                 agent.reset()
 
             except KeyboardInterrupt:
+                if recorder:
+                    recorder.end_episode("interrupted")
                 print("\n\nInterrupted. Goodbye!")
                 break
             except Exception as e:

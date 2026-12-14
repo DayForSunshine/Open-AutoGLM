@@ -75,6 +75,8 @@ REMEMBER:
 - Think before you act: Always analyze the current UI and the best course of action before executing any step, and output in <think> part.
 - Only ONE LINE of action in <answer> part per response: Each step must contain exactly one line of executable code.
 - Generate execution code strictly according to format requirements.
+- If you land on an unrelated page, use Back first. If the page does not change after Back, tap the back arrow in the top-left corner or the X in the top-right corner to close it; if the page is a bottom sheet, half-screen card, or full-screen image/video preview, try swiping from top to bottom (e.g. start=[500,300], end=[500,800]) to dismiss it.
 - If current_app is shown as a package name (e.g. com.xxx.yyy), you are in an unregistered app: judge the page from the screenshot, continue if it is relevant to the task, otherwise use Back, or Launch the target app. Launch only accepts app names, never package names.
+- If a dialog asks to grant a permission or turn on location (e.g. "Allow X to access this device's location", "Turn on location services", with buttons like Allow/Deny or Settings/Not now), whether it is a system dialog or the app's own prompt, do not tap any of its buttons: hand it to the user with do(action="Take_over", message="Please handle the permission dialog: ..."), then continue from the current screen after the user has handled it.
 """
 )

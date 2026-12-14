@@ -7,7 +7,7 @@ from typing import List, Optional, Tuple
 
 from phone_agent.config.apps_harmonyos import APP_ABILITIES, APP_PACKAGES
 from phone_agent.config.timing import TIMING_CONFIG
-from phone_agent.hdc.connection import _run_hdc_command
+from phone_agent.hdc.connection import _run_hdc_action, _run_hdc_command
 import re
 
 def get_current_app(device_id: str | None = None) -> str:
@@ -95,9 +95,8 @@ def tap(
     hdc_prefix = _get_hdc_prefix(device_id)
 
     # HarmonyOS uses uitest uiInput click
-    _run_hdc_command(
+    _run_hdc_action(
         hdc_prefix + ["shell", "uitest", "uiInput", "click", str(x), str(y)],
-        capture_output=True
     )
     time.sleep(delay)
 
@@ -120,9 +119,8 @@ def double_tap(
     hdc_prefix = _get_hdc_prefix(device_id)
 
     # HarmonyOS uses uitest uiInput doubleClick
-    _run_hdc_command(
+    _run_hdc_action(
         hdc_prefix + ["shell", "uitest", "uiInput", "doubleClick", str(x), str(y)],
-        capture_output=True
     )
     time.sleep(delay)
 
@@ -151,9 +149,8 @@ def long_press(
 
     # HarmonyOS uses uitest uiInput longClick
     # Note: longClick may have a fixed duration, duration_ms parameter might not be supported
-    _run_hdc_command(
+    _run_hdc_action(
         hdc_prefix + ["shell", "uitest", "uiInput", "longClick", str(x), str(y)],
-        capture_output=True,
     )
     time.sleep(delay)
 
@@ -192,7 +189,7 @@ def swipe(
 
     # HarmonyOS uses uitest uiInput swipe
     # Format: swipe startX startY endX endY duration
-    _run_hdc_command(
+    _run_hdc_action(
         hdc_prefix
         + [
             "shell",
@@ -205,7 +202,7 @@ def swipe(
             str(end_y),
             str(duration_ms),
         ],
-        capture_output=True,
+        timeout=duration_ms / 1000 + 10,
     )
     time.sleep(delay)
 
@@ -224,9 +221,8 @@ def back(device_id: str | None = None, delay: float | None = None) -> None:
     hdc_prefix = _get_hdc_prefix(device_id)
 
     # HarmonyOS uses uitest uiInput keyEvent Back
-    _run_hdc_command(
+    _run_hdc_action(
         hdc_prefix + ["shell", "uitest", "uiInput", "keyEvent", "Back"],
-        capture_output=True
     )
     time.sleep(delay)
 
@@ -245,9 +241,8 @@ def home(device_id: str | None = None, delay: float | None = None) -> None:
     hdc_prefix = _get_hdc_prefix(device_id)
 
     # HarmonyOS uses uitest uiInput keyEvent Home
-    _run_hdc_command(
+    _run_hdc_action(
         hdc_prefix + ["shell", "uitest", "uiInput", "keyEvent", "Home"],
-        capture_output=True
     )
     time.sleep(delay)
 
@@ -283,7 +278,7 @@ def launch_app(
 
     # HarmonyOS uses 'aa start' command to launch apps
     # Format: aa start -b {bundle} -a {ability}
-    _run_hdc_command(
+    _run_hdc_action(
         hdc_prefix
         + [
             "shell",
@@ -294,7 +289,8 @@ def launch_app(
             "-a",
             ability,
         ],
-        capture_output=True,
+        timeout=20,
+        fail_on_error_output=True,  # e.g. "error: failed to start ability."
     )
     time.sleep(delay)
     return True

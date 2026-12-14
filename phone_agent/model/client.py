@@ -25,10 +25,16 @@ class ModelConfig:
     extra_body: dict[str, Any] = field(default_factory=dict)
     lang: str = "cn"  # Language for UI messages: 'cn' or 'en'
     # Force strict "<think>...</think>\n<answer>...</answer>" output via
-    # vLLM guided decoding (XGrammar backend), instead of relying on the
+    # vLLM grammar-constrained decoding (XGrammar), instead of relying on the
     # model to follow the format in the system prompt unassisted.
     use_guided_decoding: bool = True
-    guided_decoding_backend: str = "xgrammar"
+    # Which request field the vLLM server understands:
+    #   "structured_outputs": newer vLLM, extra_body={"structured_outputs": {"grammar": ...}};
+    #       the backend is chosen server-side (--structured-outputs-config, default auto).
+    #   "legacy": older vLLM (e.g. NGC vllm:25.09), extra_body={"guided_grammar": ...,
+    #       "guided_decoding_backend": ...}. Newer vLLM silently ignores these fields.
+    guided_decoding_api: str = "structured_outputs"
+    guided_decoding_backend: str = "xgrammar"  # only sent with guided_decoding_api="legacy"
 
 
 @dataclass
@@ -58,21 +64,33 @@ class ModelClient:
 
     def _build_extra_body(self) -> dict[str, Any]:
         """
-        Merge guided-decoding params (XGrammar) into extra_body.
+        Merge grammar-constrained decoding params (XGrammar) into extra_body.
 
         Forces the server to only emit tokens matching ACTION_GRAMMAR, i.e.
         the "<think>...</think>\\n<answer>...</answer>" format required by
-        the system prompt. Explicit keys in config.extra_body win, so callers
-        can still opt out (e.g. use_guided_decoding=False, or pass their own
-        guided_grammar/guided_json for a different backend such as SGLang).
+        the system prompt. The request field depends on the vLLM version (see
+        ModelConfig.guided_decoding_api). Explicit keys in config.extra_body
+        win, so callers can still override them or pass their own constraint
+        for a different backend such as SGLang.
         """
         if not self.config.use_guided_decoding:
             return self.config.extra_body
 
-        guided_params = {
-            "guided_grammar": ACTION_GRAMMAR,
-            "guided_decoding_backend": self.config.guided_decoding_backend,
-        }
+        api = self.config.guided_decoding_api
+        if api == "structured_outputs":
+            guided_params: dict[str, Any] = {
+                "structured_outputs": {"grammar": ACTION_GRAMMAR}
+            }
+        elif api == "legacy":
+            guided_params = {
+                "guided_grammar": ACTION_GRAMMAR,
+                "guided_decoding_backend": self.config.guided_decoding_backend,
+            }
+        else:
+            raise ValueError(
+                f"Unknown guided_decoding_api {api!r}; "
+                "expected 'structured_outputs' or 'legacy'"
+            )
         return {**guided_params, **self.config.extra_body}
 
     def request(self, messages: list[dict[str, Any]]) -> ModelResponse:

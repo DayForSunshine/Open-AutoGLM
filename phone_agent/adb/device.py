@@ -6,8 +6,10 @@ import subprocess
 import time
 from typing import List, Optional, Tuple
 
+from phone_agent.adb.connection import adb_failure, run_adb_command
 from phone_agent.config.apps import APP_PACKAGES
 from phone_agent.config.timing import TIMING_CONFIG
+from phone_agent.errors import DeviceCommandError
 
 
 def get_current_app(device_id: str | None = None) -> str:
@@ -31,11 +33,19 @@ def get_current_app(device_id: str | None = None) -> str:
             failing loudly — the model would act on a false premise about
             the screen state. An unregistered package name is still the
             truth, so it is returned rather than raised.
+        subprocess.TimeoutExpired: If `adb shell dumpsys window` does not
+            finish within 10 seconds (device hung / adb unresponsive).
     """
     adb_prefix = _get_adb_prefix(device_id)
 
+    # timeout: 设备卡住/adb 无响应时抛 subprocess.TimeoutExpired，而不是无限阻塞；
+    # 该异常会被 agent.py 的 _execute_step 捕获并结束任务。
     result = subprocess.run(
-        adb_prefix + ["shell", "dumpsys", "window"], capture_output=True, text=True, encoding="utf-8"
+        adb_prefix + ["shell", "dumpsys", "window"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=10,
     )
     output = result.stdout
     if not output or result.returncode != 0:    #相比原来只有if not output，这里多了一个判断 result.returncode != 0，表示如果 adb shell dumpsys window 命令执行失败（返回码非 0），也会抛出 ValueError，而不是继续往下解析输出。
@@ -104,9 +114,7 @@ def tap(
 
     adb_prefix = _get_adb_prefix(device_id)
 
-    subprocess.run(
-        adb_prefix + ["shell", "input", "tap", str(x), str(y)], capture_output=True
-    )
+    run_adb_command(adb_prefix + ["shell", "input", "tap", str(x), str(y)])
     time.sleep(delay)
 
 
@@ -127,13 +135,9 @@ def double_tap(
 
     adb_prefix = _get_adb_prefix(device_id)
 
-    subprocess.run(
-        adb_prefix + ["shell", "input", "tap", str(x), str(y)], capture_output=True
-    )
+    run_adb_command(adb_prefix + ["shell", "input", "tap", str(x), str(y)])
     time.sleep(TIMING_CONFIG.device.double_tap_interval)
-    subprocess.run(
-        adb_prefix + ["shell", "input", "tap", str(x), str(y)], capture_output=True
-    )
+    run_adb_command(adb_prefix + ["shell", "input", "tap", str(x), str(y)])
     time.sleep(delay)
 
 
@@ -159,10 +163,10 @@ def long_press(
 
     adb_prefix = _get_adb_prefix(device_id)
 
-    subprocess.run(
+    run_adb_command(
         adb_prefix
         + ["shell", "input", "swipe", str(x), str(y), str(x), str(y), str(duration_ms)],
-        capture_output=True,
+        timeout=duration_ms / 1000 + 10,  # the command itself blocks for duration_ms
     )
     time.sleep(delay)
 
@@ -199,7 +203,7 @@ def swipe(
         duration_ms = int(dist_sq / 1000)
         duration_ms = max(1000, min(duration_ms, 2000))  # Clamp between 1000-2000ms
 
-    subprocess.run(
+    run_adb_command(
         adb_prefix
         + [
             "shell",
@@ -211,7 +215,7 @@ def swipe(
             str(end_y),
             str(duration_ms),
         ],
-        capture_output=True,
+        timeout=duration_ms / 1000 + 10,
     )
     time.sleep(delay)
 
@@ -229,9 +233,7 @@ def back(device_id: str | None = None, delay: float | None = None) -> None:
 
     adb_prefix = _get_adb_prefix(device_id)
 
-    subprocess.run(
-        adb_prefix + ["shell", "input", "keyevent", "4"], capture_output=True
-    )
+    run_adb_command(adb_prefix + ["shell", "input", "keyevent", "4"])
     time.sleep(delay)
 
 
@@ -248,9 +250,7 @@ def home(device_id: str | None = None, delay: float | None = None) -> None:
 
     adb_prefix = _get_adb_prefix(device_id)
 
-    subprocess.run(
-        adb_prefix + ["shell", "input", "keyevent", "KEYCODE_HOME"], capture_output=True
-    )
+    run_adb_command(adb_prefix + ["shell", "input", "keyevent", "KEYCODE_HOME"])
     time.sleep(delay)
 
 
@@ -266,7 +266,18 @@ def launch_app(
         delay: Delay in seconds after launching. If None, uses configured default.
 
     Returns:
-        True if app was launched, False if app not found.
+        True if the launch command succeeded, False if the app is unknown
+        (not in APP_PACKAGES) or its package is not installed on the device.
+
+    Raises:
+        DeviceCommandError: If adb/monkey itself failed (device offline,
+            timeout, ...). That is a device problem, not "app not found", so
+            it is raised rather than folded into the False return value.
+
+    Note:
+        True means monkey dispatched the launcher intent; it does not prove
+        the app actually reached the foreground. The next step's
+        screenshot / get_current_app() is what confirms that.
     """
     if delay is None:
         delay = TIMING_CONFIG.device.default_launch_delay
@@ -277,7 +288,11 @@ def launch_app(
     adb_prefix = _get_adb_prefix(device_id)
     package = APP_PACKAGES[app_name]
 
-    subprocess.run(
+    # adb [-s <device_id>] shell monkey -p com.tencent.mm -c android.intent.category.LAUNCHER 1
+    # check=False: inspect the output before the return code, so that
+    # "package not installed" (monkey aborts, non-zero exit) is reported as
+    # app-not-found instead of a generic adb failure.
+    result = run_adb_command(
         adb_prefix
         + [
             "shell",
@@ -286,18 +301,27 @@ def launch_app(
             package,
             "-c",
             "android.intent.category.LAUNCHER",
-            "1",  #捕获 stdout/stderr（不打印到终端），但这里没有检查返回码或输出内容——也就是说，即使这条 ADB 命令实际执行失败（比如设备未连接、包名不存在于设备上），代码也不会感知到，仍然会继续往下走。
-        ],        #adb [-s <device_id>] shell monkey -p com.tencent.mm -c android.intent.category.LAUNCHER 1
-
-        capture_output=True,
+            "1",
+        ],
+        timeout=20,
+        check=False,
     )
+    output = f"{result.stdout}\n{result.stderr}"
+    if "No activities found" in output:
+        return False
+    if result.returncode != 0 or "monkey aborted" in output:
+        raise adb_failure(
+            adb_prefix,
+            result,
+            message=(
+                f"Failed to launch {app_name} ({package}), returncode={result.returncode}: "
+                f"{output.strip() or 'no output'}"
+            ),
+        )
+
     time.sleep(delay)
-    return True  
-    '''
-    ADB 命令实际执行失败（设备离线、subprocess.run 返回非 0 退出码）；该包名在设备上根本没有安装；monkey 命令因权限或系统原因未能真正拉起应用。
-    这些情况下函数依然返回 True，因为代码没有检查 subprocess.run(...) 的返回结果（capture_output=True 但没有读取 .returncode 或 .stderr）。
-    所以 launch_app 返回值的准确含义是"应用名合法、命令已发出"，而不是"应用确实已经在前台运行"——上层如果要确认真实启动结果，需要依赖后续的截图/get_current_app 检测，而不能完全信任这个返回值。
-    '''
+    return True
+
 
 def _get_adb_prefix(device_id: str | None) -> list:
     """Get ADB command prefix with optional device specifier."""

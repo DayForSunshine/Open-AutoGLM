@@ -6,13 +6,21 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from phone_agent.actions import ActionHandler
-from phone_agent.actions.handler import do, finish, parse_action
+from phone_agent.actions.handler import do, finish, parse_action    # do 未被使用：parse_action 直接手写 {"_metadata": "do", ...} 字典；finish 用于在解析失败(232行)/执行异常(253行)时手动构造结束 action 字典
+from phone_agent.actions.handler import ActionResult
 from phone_agent.config import get_messages, get_system_prompt
+from phone_agent.config.i18n import get_message
 from phone_agent.device_factory import get_device_factory
 from phone_agent.model import ModelClient, ModelConfig
-from phone_agent.model.client import MessageBuilder    
+from phone_agent.model.client import MessageBuilder
+from phone_agent.recorder import TrajectoryRecorder
 #model包的 __init__.py 只显式地把 ModelClient 和 ModelConfig 从 client.py 里"提升"到了 phone_agent.model 这个包的命名空间下，并没有包含 MessageBuilder。
 #Python 的包导入机制中，子模块（client.py）里定义的名字并不会自动出现在父包（model）的命名空间里，除非父包的 __init__.py 显式 import 了它
+
+
+# 没有截图（敏感页面或截图失败）时仍允许执行的动作：它们不依赖屏幕坐标或输入框内容。
+# Tap/Swipe/Type/Long Press/Double Tap 等在看不见屏幕时会被拦截，避免在支付页等处盲点、盲输
+BLIND_SAFE_ACTIONS = ("Back", "Home", "Wait", "Launch", "Take_over", "Note", "Call_API", "Interact")
 
 
 @dataclass
@@ -52,7 +60,12 @@ class PhoneAgent:
         model_config: Configuration for the AI model.
         agent_config: Configuration for the agent behavior.
         confirmation_callback: Optional callback for sensitive action confirmation.
-        takeover_callback: Optional callback for takeover requests.
+        takeover_callback: Optional callback for takeover requests. Must block
+            until the user has finished on the phone: the agent takes a new
+            screenshot as soon as it returns.
+        recorder: Optional TrajectoryRecorder; when given, every step
+            (screenshot, prompt text, model output, result) is saved for
+            building fine-tuning data.
 
     Example:
         >>> from phone_agent import PhoneAgent
@@ -69,19 +82,23 @@ class PhoneAgent:
         agent_config: AgentConfig | None = None,
         confirmation_callback: Callable[[str], bool] | None = None,
         takeover_callback: Callable[[str], None] | None = None,
+        recorder: TrajectoryRecorder | None = None,
     ):
         self.model_config = model_config or ModelConfig()
         self.agent_config = agent_config or AgentConfig()
+        self.recorder = recorder
 
         self.model_client = ModelClient(self.model_config)
         self.action_handler = ActionHandler(
             device_id=self.agent_config.device_id,
             confirmation_callback=confirmation_callback,
             takeover_callback=takeover_callback,
+            lang=self.agent_config.lang,
         )
 
         self._context: list[dict[str, Any]] = []
         self._step_count = 0
+        self._last_action_error: str | None = None
 
     def run(self, task: str) -> str:
         """
@@ -95,6 +112,7 @@ class PhoneAgent:
         """
         self._context = []
         self._step_count = 0
+        self._last_action_error = None
 
         # First step with user prompt
         result = self._execute_step(task, is_first=True)
@@ -109,6 +127,8 @@ class PhoneAgent:
             if result.finished:
                 return result.message or "Task completed"
 
+        if self.recorder:
+            self.recorder.end_episode("max_steps", "Max steps reached")
         return "Max steps reached"
 
     def step(self, task: str | None = None) -> StepResult:
@@ -132,19 +152,50 @@ class PhoneAgent:
 
     def reset(self) -> None:
         """Reset the agent state for a new task."""
+        if self.recorder:
+            self.recorder.end_episode("interrupted")  # no-op if the episode already ended
         self._context = []
         self._step_count = 0
+        self._last_action_error = None
 
     def _execute_step(
         self, user_prompt: str | None = None, is_first: bool = False
     ) -> StepResult:
         """Execute a single step of the agent loop."""
         self._step_count += 1
+        if is_first and self.recorder:
+            self.recorder.start_episode(user_prompt, self.agent_config.system_prompt)
 
         # Capture current screen state
         device_factory = get_device_factory()
         try:
             screenshot = device_factory.get_screenshot(self.agent_config.device_id)
+
+            # 敏感页面（支付、密码等，识别规则见 adb/screenshot.py）：不问模型，直接交给用户
+            # 手动完成或取消，完成后重新截图。只接管一次：用户回来后仍停在敏感页面，就交给模型，
+            # 此时看不到屏幕，只能用 Back/Home/Take_over/finish 等（见 BLIND_SAFE_ACTIONS）
+            # 系统权限弹窗（takeover_kind="permission"）同样先交给用户，但截图照常发给模型
+            # 锁屏/熄屏（takeover_kind="locked"）例外：不限次数，一直等到解锁才往下走
+            takeover_page = getattr(screenshot, "takeover_reason", None)
+            takeover_kind = getattr(screenshot, "takeover_kind", "sensitive")
+            if takeover_page:
+                self.action_handler.takeover_callback(
+                    get_message(f"{takeover_kind}_takeover", self.agent_config.lang).format(page=takeover_page)
+                )
+                screenshot = device_factory.get_screenshot(self.agent_config.device_id)
+                # 锁屏/熄屏：模型看不到屏幕，也不能代为解锁，交给它只会浪费步数。只要还检测到
+                # 锁屏就继续等用户解锁，不把这一步交给模型（Ctrl+C 可中断任务）
+                while (
+                    getattr(screenshot, "takeover_kind", None) == "locked"
+                    and getattr(screenshot, "takeover_reason", None)
+                ):
+                    self.action_handler.takeover_callback(
+                        get_message("locked_still", self.agent_config.lang).format(
+                            page=getattr(screenshot, "takeover_reason", None)
+                        )
+                    )
+                    screenshot = device_factory.get_screenshot(self.agent_config.device_id)
+
             current_app = device_factory.get_current_app(self.agent_config.device_id)
         except Exception as e:
             # get_current_app fails fast (raises) instead of silently
@@ -153,6 +204,8 @@ class PhoneAgent:
             # clean StepResult instead of an unhandled crash out of run()/step().
             if self.agent_config.verbose:
                 traceback.print_exc()
+            if self.recorder:
+                self.recorder.end_episode("device_error", f"Device error: {e}")
             return StepResult(
                 success=False,
                 finished=True,
@@ -165,16 +218,42 @@ class PhoneAgent:
         # when that happens, tell the model directly via text instead of
         # silently sending a black/meaningless placeholder image.
         extra_screen_info: dict[str, Any] = {}
+        # hdc 的 Screenshot 没有 error 字段，用 getattr 兼容
+        screenshot_error = getattr(screenshot, "error", None)
         if screenshot.is_sensitive:
             extra_screen_info["screenshot_status"] = "blocked_sensitive_screen"
             extra_screen_info["screenshot_note"] = (
-                "No screenshot was captured this step: the device blocked "
-                "capture, likely because the current screen is sensitive "
-                "(e.g. a payment or password page)."
+                "No screenshot is shown this step: the current screen is "
+                "sensitive (e.g. a payment or password page) or shows "
+                "protected content."
             )
-        elif screenshot.error:
+        elif getattr(screenshot, "takeover_kind", None) == "locked" and getattr(screenshot, "takeover_reason", None):
+            # 用户接管回来后仍是锁屏/熄屏
+            extra_screen_info["screenshot_status"] = "device_locked"
+            extra_screen_info["screenshot_note"] = (
+                "No screenshot is shown this step: the phone screen is off or "
+                "locked. Do not try to unlock it; hand it to the user with Take_over."
+            )
+        elif screenshot_error:
             extra_screen_info["screenshot_status"] = "capture_failed"
-            extra_screen_info["screenshot_error"] = screenshot.error
+            extra_screen_info["screenshot_error"] = screenshot_error
+
+        if takeover_page:
+            extra_screen_info["manual_takeover"] = get_message(
+                f"{takeover_kind}_taken_over", self.agent_config.lang
+            ).format(page=takeover_page)
+
+        # 这一步看不到屏幕：告诉模型只能用哪些动作（执行前还会再拦一次，见下方）
+        is_blind = screenshot.is_sensitive or bool(screenshot_error) or not screenshot.base64_data
+        if is_blind:
+            extra_screen_info["allowed_actions_without_screenshot"] = list(BLIND_SAFE_ACTIONS) + ["finish"]
+
+        # Tell the model if its previous action failed. Without this it only
+        # sees the new screenshot and tends to repeat the same failing action.
+        if self._last_action_error:
+            extra_screen_info["last_action_status"] = "failed"
+            extra_screen_info["last_action_error"] = self._last_action_error
+            self._last_action_error = None  # report each failure only once
 
         # Build messages
         if is_first:
@@ -210,11 +289,13 @@ class PhoneAgent:
             print("\n" + "=" * 50)
             print(f"💭 {msgs['thinking']}:")
             print("-" * 50)
-            response = self.model_client.request(self._context)  #对模型原始回复进行处理再返回
-            #print("🔍 RAW RESPONSE:", response.raw_content)
+            response = self.model_client.request(self._context)  #对模型原始回复进行处理,返回ModelResponse对象，里面包含 thinking 和 action 两个字段
+            print("🔍 RAW RESPONSE:", response.raw_content)
         except Exception as e:
             if self.agent_config.verbose:
                 traceback.print_exc()
+            if self.recorder:
+                self.recorder.end_episode("model_error", f"Model error: {e}")
             return StepResult(
                 success=False,
                 finished=True,
@@ -225,11 +306,11 @@ class PhoneAgent:
 
         # Parse action from response
         try:
-            action = parse_action(response.action)  #进一步处理response，提取出action字段，返回一个字典
+            action = parse_action(response.action)  #进一步处理response的ModelResponse对象，提取出action字段，返回一个字典
         except ValueError:
             if self.agent_config.verbose:
                 traceback.print_exc()
-            action = finish(message=response.action)  #
+            action = finish(message=response.action)  #kwargs = {"message": response.action}，finish内部再加上 _metadata 后返回：{"message": response.action, "_metadata": "finish"}，为了和 parse_action 正常解析 finish(...) 时得到的结构保持一致
 
         if self.agent_config.verbose:
             # Print thinking process
@@ -243,9 +324,12 @@ class PhoneAgent:
 
         # Execute action
         try:
-            result = self.action_handler.execute(
-                action, screenshot.width, screenshot.height  #action的message字段execute后会被handler.py 63行提取
-            )
+            if is_blind and self._is_blind_unsafe(action):
+                result = self._block_blind_action(action)
+            else:
+                result = self.action_handler.execute(
+                    action, screenshot.width, screenshot.height  #action的message字段execute后会被handler.py 63行提取
+                )
         except Exception as e:  #由于 execute() 内部已经把 handler_method 的所有异常都吞掉了，能触发这层 except 的，只能是 execute() 内层 try 之前的代码出问题——比如第 59 行 action.get("_metadata") 如果 action 根本不是字典（理论上不应该发生，但作为防御性兜底存在）。
             if self.agent_config.verbose:
                 traceback.print_exc()
@@ -261,7 +345,11 @@ class PhoneAgent:
         )
 
         # Check if finished
-        finished = action.get("_metadata") == "finish" or result.should_finish
+        finished = action.get("_metadata") == "finish" or result.should_finish #前面是模型输出了 finish(...)，后面是 handler.py 里 execute() 返回的 ActionResult 对象的 should_finish 字段为 True，表示任务结束，包括execute() 内部执行了 finish(...) 或者模型输出了 finish(...)，或者 handler.py 里 execute() 内部捕获了异常并返回了 finish(...)，总之只要 should_finish 为 True，就表示任务结束。
+
+        # Remember a failed (but not task-ending) action for the next step's screen_info
+        if not result.success and not finished:
+            self._last_action_error = result.message or "Action failed"
 
         if finished and self.agent_config.verbose:
             msgs = get_messages(self.agent_config.lang)
@@ -271,12 +359,55 @@ class PhoneAgent:
             )
             print("=" * 50 + "\n")
 
+        message = result.message or action.get("message")
+        if self.recorder:
+            self.recorder.record_step(
+                user_text=text_content,
+                screenshot_base64=screenshot.base64_data,
+                width=screenshot.width,
+                height=screenshot.height,
+                current_app=current_app,
+                thinking=response.thinking,
+                action=response.action,
+                raw_response=response.raw_content,
+                parsed_action=action,
+                success=result.success,
+                message=message,
+                finished=finished,
+            )
+            if finished:
+                self.recorder.end_episode("finished", message)
+
         return StepResult(
             success=result.success,
             finished=finished,
             action=action,
             thinking=response.thinking,
-            message=result.message or action.get("message"),
+            message=message,
+        )
+
+    @staticmethod
+    def _is_blind_unsafe(action: dict[str, Any]) -> bool:
+        """True for a 'do' action that needs to see the screen (Tap, Type, Swipe, ...)."""
+        return action.get("_metadata") == "do" and action.get("action") not in BLIND_SAFE_ACTIONS
+
+    def _block_blind_action(self, action: dict[str, Any]) -> ActionResult:
+        """Stand in for an action the model tried to run without a screenshot.
+
+        The action is never sent to the device; the model is told it was
+        blocked and which actions are still allowed. Handing a sensitive page
+        to the user happens earlier, before the model is asked (see
+        takeover_reason in _execute_step), so this only blocks. Repeated
+        capture failures end the task in adb/screenshot.py.
+        """
+        action_name = action.get("action")
+        print(f"🛑 Blocked {action_name}: no screenshot this step")
+        return ActionResult(
+            success=False,
+            should_finish=False,
+            message=get_message("err_blind_action_blocked", self.agent_config.lang).format(
+                action=action_name, allowed=", ".join(BLIND_SAFE_ACTIONS + ("finish",))
+            ),
         )
 
     @property

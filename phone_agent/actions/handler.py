@@ -7,8 +7,10 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from phone_agent.config.i18n import get_message
 from phone_agent.config.timing import TIMING_CONFIG
 from phone_agent.device_factory import get_device_factory
+from phone_agent.errors import DeviceCommandError
 
 
 @dataclass
@@ -21,6 +23,38 @@ class ActionResult:
     requires_confirmation: bool = False
 
 
+class InvalidActionArgs(ValueError):
+    """The model's action has missing/malformed arguments (e.g. element=[500]).
+
+    Carries an i18n message key plus its parameters rather than a finished
+    sentence, so the handler can render it in the agent's language.
+    """
+
+    def __init__(self, message_key: str, **params: Any):
+        self.message_key = message_key
+        self.params = params
+        super().__init__(self.render("en"))
+
+    def render(self, lang: str) -> str:
+        return get_message(self.message_key, lang).format(**self.params)
+
+
+def _parse_point(action: dict, key: str) -> tuple[float, float]:
+    """Validate a 0-1000 relative point argument such as element=[x, y]."""
+    value = action.get(key)
+    if value is None:
+        raise InvalidActionArgs("arg_missing_point", key=key)
+    if (
+        not isinstance(value, (list, tuple))
+        or len(value) != 2
+        or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in value)
+    ):
+        raise InvalidActionArgs("arg_bad_point", key=key, value=repr(value))
+    if not all(0 <= v <= 1000 for v in value):
+        raise InvalidActionArgs("arg_point_out_of_range", key=key, value=list(value))
+    return value[0], value[1]
+
+
 class ActionHandler:
     """
     Handles execution of actions from AI model output.
@@ -29,7 +63,12 @@ class ActionHandler:
         device_id: Optional ADB device ID for multi-device setups.
         confirmation_callback: Optional callback for sensitive action confirmation.
             Should return True to proceed, False to cancel.
-        takeover_callback: Optional callback for takeover requests (login, captcha).
+        takeover_callback: Optional callback for takeover requests (login, captcha,
+            sensitive pages, permission dialogs, lock screen). Must block until
+            the user has finished on the phone: the agent takes a new screenshot
+            as soon as it returns.
+        lang: Language of the error messages fed back to the model
+            ('cn' or 'en'), normally AgentConfig.lang.
     """
 
     def __init__(
@@ -37,8 +76,10 @@ class ActionHandler:
         device_id: str | None = None,
         confirmation_callback: Callable[[str], bool] | None = None,
         takeover_callback: Callable[[str], None] | None = None,
+        lang: str = "cn",
     ):
         self.device_id = device_id
+        self.lang = lang
         self.confirmation_callback = confirmation_callback or self._default_confirmation
         self.takeover_callback = takeover_callback or self._default_takeover
 
@@ -58,16 +99,16 @@ class ActionHandler:
         """
         action_type = action.get("_metadata")  #将模型返回值比如do(action="Tap", element=[499,93])通过parse_action解析为{"_metadata": "do", "action": "Tap", "element": [499, 93]}，首先获取do/finish类型
 
-        if action_type == "finish":
+        if action_type == "finish":     #这里两种情况：模型输出了 finish(...)；另外，agent.py:232 parse_action 失败后会被包装成 finish(...)
             return ActionResult(
                 success=True, should_finish=True, message=action.get("message")
             )
 
-        if action_type != "do":  #异常分支
+        if action_type != "do":  #异常分支，一般不会出现，因为parse_action已经保证了"_metadata"字段是"do"或"finish"，否则会抛ValueError。 理论上能触发它的情况 a. 模型输出里带了 _metadata 这个参数（边缘情况）：对应下面AST解析树368-372行。b. 不经过 PhoneAgent，直接调用 ActionHandler：ActionHandler 从 phone_agent/actions/init.py 导出，是公开接口。外部代码自己拼 action 字典，比如漏了 _metadata 而得到 None，或者拼错成 "Do"，再调用 execute()，就会进入这个分支。
             return ActionResult(
                 success=False,
-                should_finish=True,
-                message=f"Unknown action type: {action_type}",
+                should_finish=True, #停止执行，结束任务
+                message=self._msg("err_unknown_action_type", action_type=action_type),
             )
 
         action_name = action.get("action")  #获取具体动作
@@ -76,20 +117,53 @@ class ActionHandler:
         if handler_method is None:
             return ActionResult(
                 success=False,
-                should_finish=False,
-                message=f"Unknown action: {action_name}",
+                should_finish=False,    #动作名未知，继续执行不结束任务
+                message=self._msg(
+                    "err_unknown_action",
+                    action=action_name,
+                    available=", ".join(self._handlers()),
+                ),
             )
 
         try:
             return handler_method(action, screen_width, screen_height)  #具体方法也返回ActionResult
+        except InvalidActionArgs as e:
+            return ActionResult(
+                success=False,
+                should_finish=False,
+                message=self._msg("err_invalid_args", action=action_name, detail=e.render(self.lang)),
+            )
+        except DeviceCommandError as e:
+            return ActionResult(
+                success=False,
+                should_finish=False,
+                message=self._msg(
+                    "err_device_failed", action=action_name, detail=e.render(self.lang)
+                ),
+            )
         except Exception as e:
             return ActionResult(
-                success=False, should_finish=False, message=f"Action failed: {e}"
+                success=False,
+                should_finish=False, #模型输出动作正确，执行时失败，继续执行不结束任务
+                message=self._msg(
+                    "err_action_failed",
+                    action=action_name,
+                    error_type=type(e).__name__,
+                    detail=e,
+                ),
             )
+
+    def _msg(self, key: str, **params: Any) -> str:
+        """Render an error message for the model in self.lang."""
+        return get_message(key, self.lang).format(**params)
 
     def _get_handler(self, action_name: str) -> Callable | None:
         """Get the handler method for an action."""
-        handlers = {
+        return self._handlers().get(action_name)
+
+    def _handlers(self) -> dict[str, Callable]:
+        """Map of action name -> handler method."""
+        return {
             "Launch": self._handle_launch,
             "Tap": self._handle_tap,
             "Type": self._handle_type,
@@ -105,7 +179,14 @@ class ActionHandler:
             "Call_API": self._handle_call_api,
             "Interact": self._handle_interact,
         }
-        return handlers.get(action_name)
+
+    def _point(
+        self, action: dict, key: str, screen_width: int, screen_height: int
+    ) -> tuple[int, int]:
+        """Validate action[key] as a 0-1000 point and convert it to absolute pixels."""
+        return self._convert_relative_to_absolute(
+            _parse_point(action, key), screen_width, screen_height
+        )
 
     def _convert_relative_to_absolute(
         self, element: list[int], screen_width: int, screen_height: int
@@ -119,21 +200,17 @@ class ActionHandler:
         """Handle app launch action."""
         app_name = action.get("app")
         if not app_name:
-            return ActionResult(False, False, "No app name specified")
+            raise InvalidActionArgs("arg_missing_app")
 
         device_factory = get_device_factory()
         success = device_factory.launch_app(app_name, self.device_id)
-        if success:  #返回True的准确含义是"应用名合法、命令已发出"，而不是"应用确实已经在前台运行"
+        if success:  #返回True的准确含义是"启动命令执行成功"，而不是"应用确实已经在前台运行"；adb/设备本身失败时 launch_app 会抛 DeviceCommandError，由 execute() 的 except 转成 success=False
             return ActionResult(True, False)
-        return ActionResult(False, False, f"App not found: {app_name}")
+        return ActionResult(False, False, self._msg("err_app_not_found", app=app_name))
 
     def _handle_tap(self, action: dict, width: int, height: int) -> ActionResult:
         """Handle tap action."""
-        element = action.get("element")  
-        if not element:
-            return ActionResult(False, False, "No element coordinates")
-
-        x, y = self._convert_relative_to_absolute(element, width, height)
+        x, y = self._point(action, "element", width, height)
 
         # Check for sensitive operation
         if "message" in action:
@@ -141,7 +218,7 @@ class ActionHandler:
                 return ActionResult(
                     success=False,
                     should_finish=True,
-                    message="User cancelled sensitive operation",
+                    message=self._msg("err_user_cancelled"),
                 )
 
         device_factory = get_device_factory()
@@ -158,13 +235,22 @@ class ActionHandler:
         original_ime = device_factory.detect_and_set_adb_keyboard(self.device_id)
         time.sleep(TIMING_CONFIG.action.keyboard_switch_delay)
 
-        # Clear existing text and type new text
-        device_factory.clear_text(self.device_id)
-        time.sleep(TIMING_CONFIG.action.text_clear_delay)
+        try:
+            # Clear existing text and type new text
+            device_factory.clear_text(self.device_id)
+            time.sleep(TIMING_CONFIG.action.text_clear_delay)
 
-        # Handle multiline text by splitting on newlines
-        device_factory.type_text(text, self.device_id)
-        time.sleep(TIMING_CONFIG.action.text_input_delay)
+            # Handle multiline text by splitting on newlines
+            device_factory.type_text(text, self.device_id)
+            time.sleep(TIMING_CONFIG.action.text_input_delay)
+        except Exception:
+            # Typing failed: still put the user's keyboard back, but report
+            # the typing error (re-raised below), not a secondary restore error.
+            try:
+                device_factory.restore_keyboard(original_ime, self.device_id)
+            except Exception as restore_error:
+                print(f"⚠️  Failed to restore keyboard {original_ime!r}: {restore_error}")
+            raise
 
         # Restore original keyboard
         device_factory.restore_keyboard(original_ime, self.device_id)
@@ -174,14 +260,8 @@ class ActionHandler:
 
     def _handle_swipe(self, action: dict, width: int, height: int) -> ActionResult:
         """Handle swipe action."""
-        start = action.get("start")
-        end = action.get("end")
-
-        if not start or not end:
-            return ActionResult(False, False, "Missing swipe coordinates")
-
-        start_x, start_y = self._convert_relative_to_absolute(start, width, height)
-        end_x, end_y = self._convert_relative_to_absolute(end, width, height)
+        start_x, start_y = self._point(action, "start", width, height)
+        end_x, end_y = self._point(action, "end", width, height)
 
         device_factory = get_device_factory()
         device_factory.swipe(start_x, start_y, end_x, end_y, device_id=self.device_id)
@@ -201,22 +281,14 @@ class ActionHandler:
 
     def _handle_double_tap(self, action: dict, width: int, height: int) -> ActionResult:
         """Handle double tap action."""
-        element = action.get("element")
-        if not element:
-            return ActionResult(False, False, "No element coordinates")
-
-        x, y = self._convert_relative_to_absolute(element, width, height)
+        x, y = self._point(action, "element", width, height)
         device_factory = get_device_factory()
         device_factory.double_tap(x, y, self.device_id)
         return ActionResult(True, False)
 
     def _handle_long_press(self, action: dict, width: int, height: int) -> ActionResult:
         """Handle long press action."""
-        element = action.get("element")
-        if not element:
-            return ActionResult(False, False, "No element coordinates")
-
-        x, y = self._convert_relative_to_absolute(element, width, height)
+        x, y = self._point(action, "element", width, height)
         device_factory = get_device_factory()
         device_factory.long_press(x, y, device_id=self.device_id)
         return ActionResult(True, False)
@@ -348,7 +420,7 @@ def parse_action(response: str) -> dict[str, Any]:
         if response.startswith('do(action="Type"') or response.startswith(
             'do(action="Type_Name"'
         ):
-            text = response.split("text=", 1)[1][1:-2]
+            text = response.split("text=", 1)[1][1:-2]  #可能会抛 IndexError：当模型输出的字符串格式不符合预期，比如缺少 text= 部分，或者引号不匹配，导致 split 后的列表长度不足。
             action = {"_metadata": "do", "action": "Type", "text": text}
             return action
         elif response.startswith("do"):
@@ -359,16 +431,16 @@ def parse_action(response: str) -> dict[str, Any]:
                 response = response.replace('\r', '\\r')
                 response = response.replace('\t', '\\t')
 
-                tree = ast.parse(response, mode="eval")
+                tree = ast.parse(response, mode="eval") #会抛 SyntaxError：当模型输出的字符串不是合法的Python表达式时，比如缺少括号、引号不匹配等。
                 if not isinstance(tree.body, ast.Call):
-                    raise ValueError("Expected a function call")
+                    raise ValueError("Expected a function call") #ValueError
 
                 call = tree.body
                 # Extract keyword arguments safely
                 action = {"_metadata": "do"}
                 for keyword in call.keywords:
                     key = keyword.arg
-                    value = ast.literal_eval(keyword.value) #当参数值不是合法字面量时，这个函数本身就会抛 ValueError。
+                    value = ast.literal_eval(keyword.value) #会抛 ValueError：当参数值不是合法字面量时。
                     action[key] = value
 
                 return action
@@ -383,7 +455,7 @@ def parse_action(response: str) -> dict[str, Any]:
         else:
             raise ValueError(f"Failed to parse action: {response}")
         return action
-    except Exception as e:  #内层的376 / 384异常被再次捕获包装，甚至一路传到agent.py 里 agent.py:194 的 except ValueError: 才被最终处理。
+    except Exception as e:  #内层的376 / 384异常被再次捕获包装，甚至一路传到agent.py 里229行的 except ValueError: 才被最终处理。
         raise ValueError(f"Failed to parse action: {e}")
 
 
