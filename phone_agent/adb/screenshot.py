@@ -252,17 +252,22 @@ def _find_lock_state(window_dump: str) -> str | None:
     Reads the PhoneWindowManager part of `dumpsys window`:
       - screen off: "interactiveState=INTERACTIVE_STATE_SLEEP" (KeyguardServiceDelegate)
         or "mAwake=false"
-      - locked: KeyguardServiceDelegate "showingAndNotOccluded=true". An activity
-        shown over the lock screen (alarm, camera, incoming call) occludes it and
-        is not treated as locked. ROMs without that line fall back to
-        "isStatusBarKeyguard=true" (Android 10 and earlier).
+      - locked: KeyguardServiceDelegate "showing=true", and not occluded
+        ("showingAndNotOccluded=false" means an activity shown over the lock
+        screen, e.g. alarm, camera, incoming call, which is not treated as locked).
+        ROMs without the "showing=" line fall back to "isStatusBarKeyguard=true"
+        (Android 10 and earlier).
+    "showingAndNotOccluded" alone is not enough: on Honor Android 10 it stays
+    true after unlocking while "showing" correctly turns false.
     Checked on Android 10 (Honor). Returns None if the dump is empty or has
     none of these fields, so an unknown format never blocks the task.
     """
     if "interactiveState=INTERACTIVE_STATE_SLEEP" in window_dump or "mAwake=false" in window_dump:
         return "screen off"
-    if "showingAndNotOccluded=" in window_dump:
-        locked = "showingAndNotOccluded=true" in window_dump
+    # 行首匹配，避免命中 mShowingDream= 之类的字段
+    showing = re.search(r"^\s*showing=(true|false)\s*$", window_dump, re.MULTILINE)
+    if showing:
+        locked = showing.group(1) == "true" and "showingAndNotOccluded=false" not in window_dump
     else:
         locked = "isStatusBarKeyguard=true" in window_dump
     return "lock screen" if locked else None

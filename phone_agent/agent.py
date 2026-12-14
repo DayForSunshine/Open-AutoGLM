@@ -2,7 +2,7 @@
 
 import json
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from phone_agent.actions import ActionHandler
@@ -14,13 +14,14 @@ from phone_agent.device_factory import get_device_factory
 from phone_agent.model import ModelClient, ModelConfig
 from phone_agent.model.client import MessageBuilder
 from phone_agent.recorder import TrajectoryRecorder
+from phone_agent.search import SearchConfig
 #model包的 __init__.py 只显式地把 ModelClient 和 ModelConfig 从 client.py 里"提升"到了 phone_agent.model 这个包的命名空间下，并没有包含 MessageBuilder。
 #Python 的包导入机制中，子模块（client.py）里定义的名字并不会自动出现在父包（model）的命名空间里，除非父包的 __init__.py 显式 import 了它
 
 
 # 没有截图（敏感页面或截图失败）时仍允许执行的动作：它们不依赖屏幕坐标或输入框内容。
 # Tap/Swipe/Type/Long Press/Double Tap 等在看不见屏幕时会被拦截，避免在支付页等处盲点、盲输
-BLIND_SAFE_ACTIONS = ("Back", "Home", "Wait", "Launch", "Take_over", "Note", "Call_API", "Interact")
+BLIND_SAFE_ACTIONS = ("Back", "Home", "Wait", "Launch", "Take_over", "Note", "Call_API", "Interact", "Search")
 
 
 @dataclass
@@ -32,6 +33,8 @@ class AgentConfig:
     lang: str = "cn"
     system_prompt: str | None = None
     verbose: bool = True
+    # Search action (web search); default reads ZHIPU_API_KEY from the environment
+    search: SearchConfig = field(default_factory=SearchConfig)
 
     def __post_init__(self):
         if self.system_prompt is None:
@@ -94,11 +97,13 @@ class PhoneAgent:
             confirmation_callback=confirmation_callback,
             takeover_callback=takeover_callback,
             lang=self.agent_config.lang,
+            search_config=self.agent_config.search,
         )
 
         self._context: list[dict[str, Any]] = []
         self._step_count = 0
         self._last_action_error: str | None = None
+        self._last_observation: dict[str, Any] | None = None
 
     def run(self, task: str) -> str:
         """
@@ -113,6 +118,7 @@ class PhoneAgent:
         self._context = []
         self._step_count = 0
         self._last_action_error = None
+        self._last_observation = None
 
         # First step with user prompt
         result = self._execute_step(task, is_first=True)
@@ -157,6 +163,7 @@ class PhoneAgent:
         self._context = []
         self._step_count = 0
         self._last_action_error = None
+        self._last_observation = None
 
     def _execute_step(
         self, user_prompt: str | None = None, is_first: bool = False
@@ -255,6 +262,13 @@ class PhoneAgent:
             extra_screen_info["last_action_error"] = self._last_action_error
             self._last_action_error = None  # report each failure only once
 
+        # Output of the previous action that the screen does not show, e.g.
+        # Search results (search_query/search_results). Shown once; the text
+        # then stays in the conversation history like any other Screen Info.
+        if self._last_observation:
+            extra_screen_info.update(self._last_observation)
+            self._last_observation = None
+
         # Build messages
         if is_first:
             self._context.append(
@@ -350,6 +364,8 @@ class PhoneAgent:
         # Remember a failed (but not task-ending) action for the next step's screen_info
         if not result.success and not finished:
             self._last_action_error = result.message or "Action failed"
+        if result.observation and not finished:
+            self._last_observation = result.observation
 
         if finished and self.agent_config.verbose:
             msgs = get_messages(self.agent_config.lang)

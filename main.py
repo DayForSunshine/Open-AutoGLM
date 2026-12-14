@@ -31,6 +31,7 @@ from phone_agent.config.apps_ios import list_supported_apps as list_ios_apps
 from phone_agent.device_factory import DeviceType, get_device_factory, set_device_type
 from phone_agent.model import ModelConfig
 from phone_agent.recorder import TrajectoryRecorder
+from phone_agent.search import SEARCH_ENGINES, SearchConfig
 from phone_agent.xctest import XCTestConnection
 from phone_agent.xctest import list_devices as list_ios_devices
 
@@ -452,6 +453,25 @@ Examples:
         ),
     )
 
+    # Web search (Search action)
+    parser.add_argument(
+        "--search-api-key",
+        type=str,
+        default=os.getenv("ZHIPU_API_KEY"),
+        help=(
+            "Zhipu BigModel API key for the Search action (web search). Defaults to "
+            "ZHIPU_API_KEY; if unset and --base-url is BigModel, --apikey is used. "
+            "Without a key, Search reports an error to the model"
+        ),
+    )
+
+    parser.add_argument(
+        "--search-engine",
+        choices=list(SEARCH_ENGINES),
+        default=os.getenv("PHONE_AGENT_SEARCH_ENGINE", "search_std"),
+        help="Zhipu search engine for the Search action (default: search_std)",
+    )
+
     # Device options
     parser.add_argument(
         "--device-id",
@@ -806,6 +826,11 @@ def main():
         guided_decoding_api=args.guided_decoding_api,
     )
 
+    search_api_key = args.search_api_key
+    if not search_api_key and "bigmodel.cn" in args.base_url and args.apikey != "EMPTY":
+        search_api_key = args.apikey  # same BigModel key as the hosted model
+    search_config = SearchConfig(api_key=search_api_key, engine=args.search_engine)
+
     recorder = None
     if args.record_dir:
         if device_type == DeviceType.IOS:
@@ -830,6 +855,7 @@ def main():
             device_id=args.device_id,
             verbose=not args.quiet,
             lang=args.lang,
+            search=search_config,
         )
 
         agent = IOSPhoneAgent(
@@ -843,6 +869,7 @@ def main():
             device_id=args.device_id,
             verbose=not args.quiet,
             lang=args.lang,
+            search=search_config,
         )
 
         agent = PhoneAgent(
@@ -863,6 +890,11 @@ def main():
     print(f"Max Steps: {agent_config.max_steps}")
     print(f"Language: {agent_config.lang}")
     print(f"Device Type: {args.device_type.upper()}")
+    print(
+        f"Web Search: {search_config.engine}"
+        if search_config.enabled
+        else "Web Search: disabled (set ZHIPU_API_KEY or --search-api-key)"
+    )
     if recorder:
         print(f"Recording to: {recorder.root_dir}")
 

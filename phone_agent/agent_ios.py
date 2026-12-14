@@ -2,7 +2,7 @@
 
 import json
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from phone_agent.actions.handler import do, finish, parse_action
@@ -10,6 +10,7 @@ from phone_agent.actions.handler_ios import IOSActionHandler
 from phone_agent.config import get_messages, get_system_prompt
 from phone_agent.model import ModelClient, ModelConfig
 from phone_agent.model.client import MessageBuilder
+from phone_agent.search import SearchConfig
 from phone_agent.xctest import XCTestConnection, get_current_app, get_screenshot
 
 
@@ -24,6 +25,8 @@ class IOSAgentConfig:
     lang: str = "cn"
     system_prompt: str | None = None
     verbose: bool = True
+    # Search action (web search); default reads ZHIPU_API_KEY from the environment
+    search: SearchConfig = field(default_factory=SearchConfig)
 
     def __post_init__(self):
         if self.system_prompt is None:
@@ -95,11 +98,13 @@ class IOSPhoneAgent:
             confirmation_callback=confirmation_callback,
             takeover_callback=takeover_callback,
             lang=self.agent_config.lang,
+            search_config=self.agent_config.search,
         )
 
         self._context: list[dict[str, Any]] = []
         self._step_count = 0
         self._last_action_error: str | None = None
+        self._last_observation: dict[str, Any] | None = None
 
     def run(self, task: str) -> str:
         """
@@ -114,6 +119,7 @@ class IOSPhoneAgent:
         self._context = []
         self._step_count = 0
         self._last_action_error = None
+        self._last_observation = None
 
         # First step with user prompt
         result = self._execute_step(task, is_first=True)
@@ -154,6 +160,7 @@ class IOSPhoneAgent:
         self._context = []
         self._step_count = 0
         self._last_action_error = None
+        self._last_observation = None
 
     def _execute_step(
         self, user_prompt: str | None = None, is_first: bool = False
@@ -178,6 +185,11 @@ class IOSPhoneAgent:
             extra_screen_info["last_action_status"] = "failed"
             extra_screen_info["last_action_error"] = self._last_action_error
             self._last_action_error = None  # report each failure only once
+
+        # Output of the previous action that the screen does not show (Search results)
+        if self._last_observation:
+            extra_screen_info.update(self._last_observation)
+            self._last_observation = None
 
         # Build messages
         if is_first:
@@ -265,6 +277,8 @@ class IOSPhoneAgent:
         # Remember a failed (but not task-ending) action for the next step's screen_info
         if not result.success and not finished:
             self._last_action_error = result.message or "Action failed"
+        if result.observation and not finished:
+            self._last_observation = result.observation
 
         if finished and self.agent_config.verbose:
             msgs = get_messages(self.agent_config.lang)

@@ -11,6 +11,7 @@ from phone_agent.config.i18n import get_message
 from phone_agent.config.timing import TIMING_CONFIG
 from phone_agent.device_factory import get_device_factory
 from phone_agent.errors import DeviceCommandError
+from phone_agent.search import SearchConfig, run_search
 
 
 @dataclass
@@ -21,6 +22,9 @@ class ActionResult:
     should_finish: bool
     message: str | None = None
     requires_confirmation: bool = False
+    # Extra keys for the next step's Screen Info (e.g. Search results);
+    # the agent shows them to the model once, right after the action.
+    observation: dict[str, Any] | None = None
 
 
 class InvalidActionArgs(ValueError):
@@ -69,6 +73,8 @@ class ActionHandler:
             as soon as it returns.
         lang: Language of the error messages fed back to the model
             ('cn' or 'en'), normally AgentConfig.lang.
+        search_config: Settings for the Search action (web search); defaults
+            to SearchConfig(), which reads ZHIPU_API_KEY from the environment.
     """
 
     def __init__(
@@ -77,9 +83,11 @@ class ActionHandler:
         confirmation_callback: Callable[[str], bool] | None = None,
         takeover_callback: Callable[[str], None] | None = None,
         lang: str = "cn",
+        search_config: SearchConfig | None = None,
     ):
         self.device_id = device_id
         self.lang = lang
+        self.search_config = search_config or SearchConfig()
         self.confirmation_callback = confirmation_callback or self._default_confirmation
         self.takeover_callback = takeover_callback or self._default_takeover
 
@@ -178,6 +186,7 @@ class ActionHandler:
             "Note": self._handle_note,
             "Call_API": self._handle_call_api,
             "Interact": self._handle_interact,
+            "Search": self._handle_search,
         }
 
     def _point(
@@ -326,6 +335,17 @@ class ActionHandler:
         """Handle interaction request (user choice needed)."""
         # This action signals that user input is needed
         return ActionResult(True, False, message="User interaction required")
+
+    def _handle_search(self, action: dict, width: int, height: int) -> ActionResult:
+        """Handle web search: query the search API, no device interaction.
+
+        Results go back to the model in the next step's Screen Info.
+        """
+        query = action.get("query")
+        if not isinstance(query, str) or not query.strip():
+            raise InvalidActionArgs("arg_missing_query")
+        error, observation = run_search(query, self.search_config, self.lang)
+        return ActionResult(error is None, False, message=error, observation=observation)
 
     def _send_keyevent(self, keycode: str) -> None:
         """Send a keyevent to the device."""

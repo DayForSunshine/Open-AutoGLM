@@ -83,6 +83,13 @@ MESSAGES_ZH = {
     "arg_bad_point": "{key} 必须是包含两个数字的 [x, y]，实际为 {value}",
     "arg_point_out_of_range": "{key} 必须使用 0-1000 的相对坐标，实际为 {value}",
     "arg_missing_app": "缺少必需参数 app=\"<应用名>\"",
+    "arg_missing_query": "缺少必需参数 query=\"<搜索关键词>\"",
+    "err_search_no_key": (
+        "联网搜索未启用（没有配置智谱 API Key），Search 不可用，重试也不会成功。"
+        "请改用手机上的浏览器或App查找信息。"
+    ),
+    "err_search_failed": "联网搜索失败：{detail}。可以稍后换关键词重试一次，或改用手机上的App查找。",
+    "search_no_results": "没有搜到结果，可以换更简短或不同的关键词重试。",
 }
 
 # English messages
@@ -178,6 +185,17 @@ MESSAGES_EN = {
     "arg_bad_point": "{key} must be [x, y] with two numbers, got {value}",
     "arg_point_out_of_range": "{key} must use relative coordinates in 0-1000, got {value}",
     "arg_missing_app": "missing required argument app=\"<app name>\"",
+    "arg_missing_query": "missing required argument query=\"<search keywords>\"",
+    "err_search_no_key": (
+        "Web search is not enabled (no Zhipu API key configured), so Search is "
+        "unavailable and retrying will not help. Use a browser or app on the phone "
+        "to look the information up instead."
+    ),
+    "err_search_failed": (
+        "Web search failed: {detail}. You may retry once later with different "
+        "keywords, or use an app on the phone instead."
+    ),
+    "search_no_results": "No results. Try shorter or different keywords.",
 }
 
 

@@ -22,7 +22,7 @@ think ::= [^<]*
 action ::= do_launch | do_tap | do_tap_msg | do_type | do_type_name
          | do_interact | do_swipe | do_note | do_call_api
          | do_long_press | do_double_tap | do_take_over
-         | do_back | do_home | do_wait | finish
+         | do_back | do_home | do_wait | do_search | finish
 
 string ::= "\"" [^"\\<]* "\""
 int ::= [0-9]+
@@ -43,5 +43,6 @@ do_take_over ::= "do(action=\"Take_over\", message=" string ")"
 do_back ::= "do(action=\"Back\")"
 do_home ::= "do(action=\"Home\")"
 do_wait ::= "do(action=\"Wait\", duration=" string ")"
+do_search ::= "do(action=\"Search\", query=" string ")"
 finish ::= "finish(message=" string ")"
 """

@@ -70,6 +70,10 @@ EOF
 interrupted=0
 trap 'interrupted=1' INT
 
+# The summary at the end only counts episodes started from now on, not earlier
+# runs already in RECORD_DIR (same format as episode.json's started_at).
+RUN_START="$(date +%Y-%m-%dT%H:%M:%S)"
+
 total=$(( ${#TASKS[@]} * REPEAT ))
 n=0
 for (( r = 1; r <= REPEAT; r++ )); do
@@ -90,4 +94,4 @@ done
 
 trap - INT
 echo
-"$PYTHON" scripts/summarize_recordings.py "$RECORD_DIR"
+"$PYTHON" scripts/summarize_recordings.py "$RECORD_DIR" --since "$RUN_START"

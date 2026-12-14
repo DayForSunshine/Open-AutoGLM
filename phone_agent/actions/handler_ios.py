@@ -16,6 +16,7 @@ from phone_agent.xctest import (
 from phone_agent.actions.handler import InvalidActionArgs, _parse_point
 from phone_agent.config.i18n import get_message
 from phone_agent.errors import DeviceCommandError
+from phone_agent.search import SearchConfig, run_search
 from phone_agent.xctest.input import clear_text, hide_keyboard, type_text
 
 
@@ -27,6 +28,8 @@ class ActionResult:
     should_finish: bool
     message: str | None = None
     requires_confirmation: bool = False
+    # Extra keys for the next step's Screen Info (e.g. Search results)
+    observation: dict[str, Any] | None = None
 
 
 class IOSActionHandler:
@@ -41,6 +44,8 @@ class IOSActionHandler:
         takeover_callback: Optional callback for takeover requests (login, captcha).
         lang: Language of the error messages fed back to the model
             ('cn' or 'en'), normally AgentConfig.lang.
+        search_config: Settings for the Search action (web search); defaults
+            to SearchConfig(), which reads ZHIPU_API_KEY from the environment.
     """
 
     def __init__(
@@ -50,9 +55,11 @@ class IOSActionHandler:
         confirmation_callback: Callable[[str], bool] | None = None,
         takeover_callback: Callable[[str], None] | None = None,
         lang: str = "cn",
+        search_config: SearchConfig | None = None,
     ):
         self.wda_url = wda_url
         self.lang = lang
+        self.search_config = search_config or SearchConfig()
         self.session_id = session_id
         self.confirmation_callback = confirmation_callback or self._default_confirmation
         self.takeover_callback = takeover_callback or self._default_takeover
@@ -152,6 +159,7 @@ class IOSActionHandler:
             "Note": self._handle_note,
             "Call_API": self._handle_call_api,
             "Interact": self._handle_interact,
+            "Search": self._handle_search,
         }
 
     def _point(
@@ -296,6 +304,14 @@ class IOSActionHandler:
         """Handle interaction request (user choice needed)."""
         # This action signals that user input is needed
         return ActionResult(True, False, message="User interaction required")
+
+    def _handle_search(self, action: dict, width: int, height: int) -> ActionResult:
+        """Handle web search: query the search API, no device interaction."""
+        query = action.get("query")
+        if not isinstance(query, str) or not query.strip():
+            raise InvalidActionArgs("arg_missing_query")
+        error, observation = run_search(query, self.search_config, self.lang)
+        return ActionResult(error is None, False, message=error, observation=observation)
 
     @staticmethod
     def _default_confirmation(message: str) -> bool:
