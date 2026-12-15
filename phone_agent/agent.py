@@ -6,8 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from phone_agent.actions import ActionHandler
-from phone_agent.actions.handler import do, finish, parse_action    # do 未被使用：parse_action 直接手写 {"_metadata": "do", ...} 字典；finish 用于在解析失败(232行)/执行异常(253行)时手动构造结束 action 字典
-from phone_agent.actions.handler import ActionResult
+from phone_agent.actions.handler import ActionResult, parse_action
 from phone_agent.config import get_messages, get_system_prompt
 from phone_agent.config.i18n import get_message
 from phone_agent.device_factory import get_device_factory
@@ -29,6 +28,9 @@ class AgentConfig:
     """Configuration for the PhoneAgent."""
 
     max_steps: int = 100
+    # 模型输出无法解析成动作时，把错误反馈给模型重试；连续失败超过这个次数才结束任务。
+    # 每次重试都会占用一步（计入 max_steps）
+    max_parse_retries: int = 2
     device_id: str | None = None
     lang: str = "cn"
     system_prompt: str | None = None
@@ -104,6 +106,7 @@ class PhoneAgent:
         self._step_count = 0
         self._last_action_error: str | None = None
         self._last_observation: dict[str, Any] | None = None
+        self._parse_failures = 0  # consecutive unparseable model outputs
 
     def run(self, task: str) -> str:
         """
@@ -119,6 +122,7 @@ class PhoneAgent:
         self._step_count = 0
         self._last_action_error = None
         self._last_observation = None
+        self._parse_failures = 0
 
         # First step with user prompt
         result = self._execute_step(task, is_first=True)
@@ -164,6 +168,7 @@ class PhoneAgent:
         self._step_count = 0
         self._last_action_error = None
         self._last_observation = None
+        self._parse_failures = 0
 
     def _execute_step(
         self, user_prompt: str | None = None, is_first: bool = False
@@ -319,37 +324,59 @@ class PhoneAgent:
             )
 
         # Parse action from response
+        # 解析失败时不再伪造成 finish（那样会被当成正常结束、success=True）：这一步记为失败，
+        # 把错误反馈给模型让它下一步重新输出；连续失败超过 max_parse_retries 次才结束任务
+        action: dict[str, Any] | None
         try:
             action = parse_action(response.action)  #进一步处理response的ModelResponse对象，提取出action字段，返回一个字典
-        except ValueError:
+            parse_error = None
+            self._parse_failures = 0
+        except ValueError as e:
             if self.agent_config.verbose:
                 traceback.print_exc()
-            action = finish(message=response.action)  #kwargs = {"message": response.action}，finish内部再加上 _metadata 后返回：{"message": response.action, "_metadata": "finish"}，为了和 parse_action 正常解析 finish(...) 时得到的结构保持一致
+            action = None
+            parse_error = str(e)
+            self._parse_failures += 1
 
         if self.agent_config.verbose:
             # Print thinking process
             print("-" * 50)
             print(f"🎯 {msgs['action']}:")
-            print(json.dumps(action, ensure_ascii=False, indent=2))
+            if action is not None:
+                print(json.dumps(action, ensure_ascii=False, indent=2))
+            else:
+                print(
+                    f"⚠️  Unparseable action ({self._parse_failures}/"
+                    f"{self.agent_config.max_parse_retries + 1}): {parse_error}"
+                )
             print("=" * 50 + "\n")
 
         # Remove image from context to save space
         self._context[-1] = MessageBuilder.remove_images_from_message(self._context[-1])
 
         # Execute action
-        try:
-            if is_blind and self._is_blind_unsafe(action):
-                result = self._block_blind_action(action)
-            else:
-                result = self.action_handler.execute(
-                    action, screenshot.width, screenshot.height  #action的message字段execute后会被handler.py 63行提取
-                )
-        except Exception as e:  #由于 execute() 内部已经把 handler_method 的所有异常都吞掉了，能触发这层 except 的，只能是 execute() 内层 try 之前的代码出问题——比如第 59 行 action.get("_metadata") 如果 action 根本不是字典（理论上不应该发生，但作为防御性兜底存在）。
-            if self.agent_config.verbose:
-                traceback.print_exc()
-            result = self.action_handler.execute(  
-                finish(message=str(e)), screenshot.width, screenshot.height  #message字段execute后会被handler.py 63行提取
+        if action is None:
+            result = ActionResult(
+                success=False,
+                should_finish=self._parse_failures > self.agent_config.max_parse_retries,
+                message=get_message("err_parse_action", self.agent_config.lang).format(
+                    detail=parse_error
+                ),
             )
+        else:
+            try:
+                if is_blind and self._is_blind_unsafe(action):
+                    result = self._block_blind_action(action)
+                else:
+                    result = self.action_handler.execute(
+                        action, screenshot.width, screenshot.height
+                    )
+            except Exception as e:  # execute() 内部已吞掉动作执行的异常，这里只是防御性兜底
+                if self.agent_config.verbose:
+                    traceback.print_exc()
+                result = ActionResult(
+                    success=False, should_finish=True, message=f"Action error: {e}"
+                )
 
         # Add assistant response to context
         self._context.append(
@@ -358,8 +385,10 @@ class PhoneAgent:
             )
         )
 
-        # Check if finished
-        finished = action.get("_metadata") == "finish" or result.should_finish #前面是模型输出了 finish(...)，后面是 handler.py 里 execute() 返回的 ActionResult 对象的 should_finish 字段为 True，表示任务结束，包括execute() 内部执行了 finish(...) 或者模型输出了 finish(...)，或者 handler.py 里 execute() 内部捕获了异常并返回了 finish(...)，总之只要 should_finish 为 True，就表示任务结束。
+        # Check if finished: the model's own finish(...), or a result that ends
+        # the task (unknown action type, too many parse failures, action error)
+        is_model_finish = action is not None and action.get("_metadata") == "finish"
+        finished = is_model_finish or result.should_finish
 
         # Remember a failed (but not task-ending) action for the next step's screen_info
         if not result.success and not finished:
@@ -367,15 +396,25 @@ class PhoneAgent:
         if result.observation and not finished:
             self._last_observation = result.observation
 
+        message = result.message or (action or {}).get("message")
+
+        # Episode status: "finished" only when the model itself called finish(...)
+        if is_model_finish:
+            end_status = "finished"
+        elif action is None:
+            end_status = "parse_error"
+        else:
+            end_status = "action_error"
+
         if finished and self.agent_config.verbose:
             msgs = get_messages(self.agent_config.lang)
-            print("\n" + "🎉 " + "=" * 48)
-            print(
-                f"✅ {msgs['task_completed']}: {result.message or action.get('message', msgs['done'])}"
-            )
+            if is_model_finish:
+                print("\n" + "🎉 " + "=" * 48)
+                print(f"✅ {msgs['task_completed']}: {message or msgs['done']}")
+            else:
+                print("\n" + "=" * 50)
+                print(f"❌ Task stopped ({end_status}): {message}")
             print("=" * 50 + "\n")
-
-        message = result.message or action.get("message")
         if self.recorder:
             self.recorder.record_step(
                 user_text=text_content,
@@ -392,7 +431,7 @@ class PhoneAgent:
                 finished=finished,
             )
             if finished:
-                self.recorder.end_episode("finished", message)
+                self.recorder.end_episode(end_status, message)
 
         return StepResult(
             success=result.success,

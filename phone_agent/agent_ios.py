@@ -5,9 +5,10 @@ import traceback
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from phone_agent.actions.handler import do, finish, parse_action
-from phone_agent.actions.handler_ios import IOSActionHandler
+from phone_agent.actions.handler import parse_action
+from phone_agent.actions.handler_ios import ActionResult, IOSActionHandler
 from phone_agent.config import get_messages, get_system_prompt
+from phone_agent.config.i18n import get_message
 from phone_agent.model import ModelClient, ModelConfig
 from phone_agent.model.client import MessageBuilder
 from phone_agent.search import SearchConfig
@@ -19,6 +20,9 @@ class IOSAgentConfig:
     """Configuration for the iOS PhoneAgent."""
 
     max_steps: int = 100
+    # Consecutive unparseable model outputs fed back for a retry before the
+    # task ends; each retry uses a step (see AgentConfig.max_parse_retries)
+    max_parse_retries: int = 2
     wda_url: str = "http://localhost:8100"
     session_id: str | None = None
     device_id: str | None = None  # iOS device UDID
@@ -105,6 +109,7 @@ class IOSPhoneAgent:
         self._step_count = 0
         self._last_action_error: str | None = None
         self._last_observation: dict[str, Any] | None = None
+        self._parse_failures = 0  # consecutive unparseable model outputs
 
     def run(self, task: str) -> str:
         """
@@ -120,6 +125,7 @@ class IOSPhoneAgent:
         self._step_count = 0
         self._last_action_error = None
         self._last_observation = None
+        self._parse_failures = 0
 
         # First step with user prompt
         result = self._execute_step(task, is_first=True)
@@ -161,6 +167,7 @@ class IOSPhoneAgent:
         self._step_count = 0
         self._last_action_error = None
         self._last_observation = None
+        self._parse_failures = 0
 
     def _execute_step(
         self, user_prompt: str | None = None, is_first: bool = False
@@ -229,13 +236,20 @@ class IOSPhoneAgent:
                 message=f"Model error: {e}",
             )
 
-        # Parse action from response
+        # Parse action from response. An unparseable output is not turned into
+        # finish(...) (that would end the task as a success): the step fails,
+        # the error is fed back and the model retries, up to max_parse_retries.
+        action: dict[str, Any] | None
         try:
             action = parse_action(response.action)
-        except ValueError:
+            parse_error = None
+            self._parse_failures = 0
+        except ValueError as e:
             if self.agent_config.verbose:
                 traceback.print_exc()
-            action = finish(message=response.action)
+            action = None
+            parse_error = str(e)
+            self._parse_failures += 1
 
         if self.agent_config.verbose:
             # Print thinking process
@@ -246,23 +260,38 @@ class IOSPhoneAgent:
             print(response.thinking)
             print("-" * 50)
             print(f"🎯 {msgs['action']}:")
-            print(json.dumps(action, ensure_ascii=False, indent=2))
+            if action is not None:
+                print(json.dumps(action, ensure_ascii=False, indent=2))
+            else:
+                print(
+                    f"⚠️  Unparseable action ({self._parse_failures}/"
+                    f"{self.agent_config.max_parse_retries + 1}): {parse_error}"
+                )
             print("=" * 50 + "\n")
 
         # Remove image from context to save space
         self._context[-1] = MessageBuilder.remove_images_from_message(self._context[-1])
 
         # Execute action
-        try:
-            result = self.action_handler.execute(
-                action, screenshot.width, screenshot.height
+        if action is None:
+            result = ActionResult(
+                success=False,
+                should_finish=self._parse_failures > self.agent_config.max_parse_retries,
+                message=get_message("err_parse_action", self.agent_config.lang).format(
+                    detail=parse_error
+                ),
             )
-        except Exception as e:
-            if self.agent_config.verbose:
-                traceback.print_exc()
-            result = self.action_handler.execute(
-                finish(message=str(e)), screenshot.width, screenshot.height
-            )
+        else:
+            try:
+                result = self.action_handler.execute(
+                    action, screenshot.width, screenshot.height
+                )
+            except Exception as e:
+                if self.agent_config.verbose:
+                    traceback.print_exc()
+                result = ActionResult(
+                    success=False, should_finish=True, message=f"Action error: {e}"
+                )
 
         # Add assistant response to context
         self._context.append(
@@ -271,8 +300,10 @@ class IOSPhoneAgent:
             )
         )
 
-        # Check if finished
-        finished = action.get("_metadata") == "finish" or result.should_finish
+        # Check if finished: the model's own finish(...), or a result that ends
+        # the task (unknown action type, too many parse failures, action error)
+        is_model_finish = action is not None and action.get("_metadata") == "finish"
+        finished = is_model_finish or result.should_finish
 
         # Remember a failed (but not task-ending) action for the next step's screen_info
         if not result.success and not finished:
@@ -280,12 +311,17 @@ class IOSPhoneAgent:
         if result.observation and not finished:
             self._last_observation = result.observation
 
+        message = result.message or (action or {}).get("message")
+
         if finished and self.agent_config.verbose:
             msgs = get_messages(self.agent_config.lang)
-            print("\n" + "🎉 " + "=" * 48)
-            print(
-                f"✅ {msgs['task_completed']}: {result.message or action.get('message', msgs['done'])}"
-            )
+            if is_model_finish:
+                print("\n" + "🎉 " + "=" * 48)
+                print(f"✅ {msgs['task_completed']}: {message or msgs['done']}")
+            else:
+                reason = "parse_error" if action is None else "action_error"
+                print("\n" + "=" * 50)
+                print(f"❌ Task stopped ({reason}): {message}")
             print("=" * 50 + "\n")
 
         return StepResult(
@@ -293,7 +329,7 @@ class IOSPhoneAgent:
             finished=finished,
             action=action,
             thinking=response.thinking,
-            message=result.message or action.get("message"),
+            message=message,
         )
 
     @property

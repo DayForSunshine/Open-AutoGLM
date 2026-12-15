@@ -26,6 +26,10 @@ MESSAGES_ZH = {
     # Action errors fed back to the model (ActionHandler / IOSActionHandler)
     "err_unknown_action_type": "未知的动作类型：{action_type}",
     "err_unknown_action": "未知动作 '{action}'，可用动作：{available}",
+    "err_parse_action": (
+        "上一步的输出无法解析成动作（{detail}），没有执行。"
+        "请严格按格式只输出一个动作，例如 do(action=\"Tap\", element=[x,y]) 或 finish(message=\"...\")。"
+    ),
     "err_invalid_args": "{action} 动作参数错误：{detail}",
     "err_device_failed": "{action} 在设备上执行失败：{detail}",
     "err_action_failed": "{action} 执行失败（{error_type}）：{detail}",
@@ -118,6 +122,11 @@ MESSAGES_EN = {
     # Action errors fed back to the model (ActionHandler / IOSActionHandler)
     "err_unknown_action_type": "Unknown action type: {action_type}",
     "err_unknown_action": "Unknown action '{action}'. Available actions: {available}",
+    "err_parse_action": (
+        "The previous output could not be parsed as an action ({detail}) and was not "
+        "executed. Output exactly one action in the required format, e.g. "
+        "do(action=\"Tap\", element=[x,y]) or finish(message=\"...\")."
+    ),
     "err_invalid_args": "Invalid {action} action: {detail}",
     "err_device_failed": "{action} failed on the device: {detail}",
     "err_action_failed": "{action} failed ({error_type}): {detail}",

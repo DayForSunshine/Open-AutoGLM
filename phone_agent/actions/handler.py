@@ -107,7 +107,7 @@ class ActionHandler:
         """
         action_type = action.get("_metadata")  #将模型返回值比如do(action="Tap", element=[499,93])通过parse_action解析为{"_metadata": "do", "action": "Tap", "element": [499, 93]}，首先获取do/finish类型
 
-        if action_type == "finish":     #这里两种情况：模型输出了 finish(...)；另外，agent.py:232 parse_action 失败后会被包装成 finish(...)
+        if action_type == "finish":     #只有模型自己输出的 finish(...) 会走到这里（agent.py 在解析失败/执行异常时不再伪造 finish），success=True 表示 finish 动作本身执行成功
             return ActionResult(
                 success=True, should_finish=True, message=action.get("message")
             )
