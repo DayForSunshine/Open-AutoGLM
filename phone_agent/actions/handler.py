@@ -444,6 +444,7 @@ def parse_action(response: str) -> dict[str, Any]:
             action = {"_metadata": "do", "action": "Type", "text": text}
             return action
         elif response.startswith("do"):
+            original = response
             # Use AST parsing instead of eval for safety
             try:
                 # Escape special characters (newlines, tabs, etc.) for valid Python syntax
@@ -465,7 +466,12 @@ def parse_action(response: str) -> dict[str, Any]:
 
                 return action
             except (SyntaxError, ValueError) as e:
-                raise ValueError(f"Failed to parse do() action: {e}") #主动抛出一个新的异常（ValueError），把原始的 SyntaxError / ValueError 信息包装进新异常的消息文本里（f"...{e}" 会调用 SyntaxError.__str__() 把原始报错描述转成字符串拼进去）。
+                # The grammar lets string arguments contain plain double quotes
+                # (see phone_agent/model/grammar.py), which ast can't read.
+                action = _parse_do_with_quotes(original)
+                if action is None:
+                    raise ValueError(f"Failed to parse do() action: {e}")
+                return action #主动抛出一个新的异常（ValueError），把原始的 SyntaxError / ValueError 信息包装进新异常的消息文本里（f"...{e}" 会调用 SyntaxError.__str__() 把原始报错描述转成字符串拼进去）。
 
         elif response.startswith("finish"):
             action = {
@@ -477,6 +483,29 @@ def parse_action(response: str) -> dict[str, Any]:
         return action
     except Exception as e:  #内层的376 / 384异常被再次捕获包装，甚至一路传到agent.py 里229行的 except ValueError: 才被最终处理。
         raise ValueError(f"Failed to parse action: {e}")
+
+
+# do(action="X"[, key=[x,y]]...[, key="string"]) where the string is the last
+# argument and runs to the final '")', so it may contain unescaped quotes.
+_DO_WITH_STRING_RE = re.compile(
+    r'do\(action="(?P<action>[^"]+)"'
+    r'(?P<points>(?:, \w+=\[\d+,\s*\d+\])*)'
+    r', (?P<key>\w+)="(?P<value>.*)"\)',
+    re.DOTALL,
+)
+_POINT_ARG_RE = re.compile(r"(\w+)=\[(\d+),\s*(\d+)\]")
+
+
+def _parse_do_with_quotes(response: str) -> dict[str, Any] | None:
+    """Parse a do() action whose string argument contains plain double quotes."""
+    m = _DO_WITH_STRING_RE.fullmatch(response)
+    if m is None:
+        return None
+    action: dict[str, Any] = {"_metadata": "do", "action": m["action"]}
+    for key, x, y in _POINT_ARG_RE.findall(m["points"]):
+        action[key] = [int(x), int(y)]
+    action[m["key"]] = m["value"]
+    return action
 
 
 def do(**kwargs) -> dict[str, Any]:
